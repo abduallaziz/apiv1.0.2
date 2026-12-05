@@ -80,17 +80,17 @@ describe('AuthService.me — custom role permissions', () => {
     );
   });
 
-  it('system role: base keys are kept and not duplicated', async () => {
+  it('DENY wins: a key removed from the effective set is not re-added from the base role', async () => {
     const { service } = build({
       user: { ...USER, role: 'cashier' },
       baseGrants: ['pos.sell', 'orders.view'],
-      effective: ['pos.sell', 'orders.view'],
+      effective: ['orders.view'],
     });
     const me = await service.me('user-1');
-    expect(me.permissions.sort()).toEqual(['orders.view', 'pos.sell']);
+    expect(me.permissions).toEqual(['orders.view']);
   });
 
-  it('system + custom role: union of both', async () => {
+  it('system + custom role: effective set is returned as is', async () => {
     const { service } = build({
       user: { ...USER, role: 'cashier' },
       baseGrants: ['pos.sell'],
@@ -98,6 +98,19 @@ describe('AuthService.me — custom role permissions', () => {
     });
     const me = await service.me('user-1');
     expect(me.permissions.sort()).toEqual(['expenses.view', 'pos.sell']);
+  });
+
+  it('owner: full effective set is returned', async () => {
+    const { service } = build({
+      user: { ...USER, role: 'owner' },
+      baseGrants: ['a'],
+      effective: ['a', 'b', 'c'],
+    });
+    expect((await service.me('user-1')).permissions.sort()).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
   });
 
   it('none with no custom role: empty list', async () => {

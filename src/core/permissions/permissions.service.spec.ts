@@ -390,29 +390,35 @@ describe('PermissionsService.getEffectiveKeysForUser (GET /auth/me)', () => {
   const TENANT = 'tenant-a';
   const USER = 'user-1';
   const ACCT_ROLE_ID = 'role-acct-id';
+  const CASHIER_ROLE_ID = 'role-cashier-id';
 
-  function svc(fixtures: {
-    userRoles?: Record<string, string[]>;
-    userOverrides?: Record<
-      string,
-      { permission_key: string; action: 'GRANT' | 'DENY' }[]
-    >;
-  }) {
+  function svc(
+    fixtures: {
+      userRoles?: Record<string, string[]>;
+      userOverrides?: Record<
+        string,
+        { permission_key: string; action: 'GRANT' | 'DENY' }[]
+      >;
+      tenantCashier?: { permission_key: string; is_granted: boolean }[];
+    } = {},
+  ) {
     const supabase = buildFakeSupabase({
       globalGrants: {
         cashier: ['pos.sell', 'orders.view'],
         none: [],
       },
-      systemRoleIds: { acct: ACCT_ROLE_ID },
+      systemRoleIds: { acct: ACCT_ROLE_ID, cashier: CASHIER_ROLE_ID },
       overrides: {
         [`${TENANT}:${ACCT_ROLE_ID}`]: [
           { permission_key: 'expenses.view', is_granted: true },
           { permission_key: 'expenses.manage', is_granted: true },
           { permission_key: 'expenses.approve', is_granted: false },
         ],
+        [`${TENANT}:${CASHIER_ROLE_ID}`]: fixtures.tenantCashier ?? [],
       },
       allPermissionKeys: ['pos.sell', 'orders.view', 'expenses.view'],
-      ...fixtures,
+      userRoles: fixtures.userRoles,
+      userOverrides: fixtures.userOverrides,
     });
     return new PermissionsService(supabase as any, buildNoopCache());
   }
@@ -424,19 +430,20 @@ describe('PermissionsService.getEffectiveKeysForUser (GET /auth/me)', () => {
     expect(keys.sort()).toEqual(['expenses.manage', 'expenses.view']);
   });
 
-  it('no user_roles rows: falls back to the primary role (system role)', async () => {
-    const keys = await svc({}).getEffectiveKeysForUser(USER, TENANT, 'cashier');
+  it('no user_roles rows: primary system role grants', async () => {
+    const keys = await svc().getEffectiveKeysForUser(USER, TENANT, 'cashier');
     expect(keys.sort()).toEqual(['orders.view', 'pos.sell']);
   });
 
   it('base role none and no custom role: empty', async () => {
-    const keys = await svc({}).getEffectiveKeysForUser(USER, TENANT, 'none');
-    expect(keys).toEqual([]);
+    expect(await svc().getEffectiveKeysForUser(USER, TENANT, 'none')).toEqual(
+      [],
+    );
   });
 
-  it('system + custom roles are unioned', async () => {
+  it('primary system role + custom role are unioned', async () => {
     const keys = await svc({
-      userRoles: { [USER]: ['cashier', 'acct'] },
+      userRoles: { [USER]: ['acct'] },
     }).getEffectiveKeysForUser(USER, TENANT, 'cashier');
     expect(keys.sort()).toEqual([
       'expenses.manage',
@@ -446,21 +453,47 @@ describe('PermissionsService.getEffectiveKeysForUser (GET /auth/me)', () => {
     ]);
   });
 
-  it('per-user overrides are applied (GRANT adds, DENY removes)', async () => {
+  it('user DENY removes a key granted by the base role', async () => {
+    const keys = await svc({
+      userOverrides: { [USER]: [{ permission_key: 'pos.sell', action: 'DENY' }] },
+    }).getEffectiveKeysForUser(USER, TENANT, 'cashier');
+    expect(keys).toEqual(['orders.view']);
+  });
+
+  it('tenant override denial on the base role is respected', async () => {
+    const keys = await svc({
+      tenantCashier: [{ permission_key: 'orders.view', is_granted: false }],
+    }).getEffectiveKeysForUser(USER, TENANT, 'cashier');
+    expect(keys).toEqual(['pos.sell']);
+  });
+
+  it('user DENY removes a key granted by a custom role', async () => {
     const keys = await svc({
       userRoles: { [USER]: ['acct'] },
       userOverrides: {
-        [USER]: [
-          { permission_key: 'expenses.manage', action: 'DENY' },
-          { permission_key: 'reports.view', action: 'GRANT' },
-        ],
+        [USER]: [{ permission_key: 'expenses.manage', action: 'DENY' }],
       },
     }).getEffectiveKeysForUser(USER, TENANT, 'none');
-    expect(keys.sort()).toEqual(['expenses.view', 'reports.view']);
+    expect(keys).toEqual(['expenses.view']);
   });
 
-  it('owner primary role resolves to every permission key', async () => {
-    const keys = await svc({}).getEffectiveKeysForUser(USER, TENANT, 'owner');
+  it('user GRANT adds a key no role has', async () => {
+    const keys = await svc({
+      userRoles: { [USER]: ['acct'] },
+      userOverrides: {
+        [USER]: [{ permission_key: 'reports.view', action: 'GRANT' }],
+      },
+    }).getEffectiveKeysForUser(USER, TENANT, 'cashier');
+    expect(keys).toContain('reports.view');
+    expect(keys).toContain('pos.sell');
+  });
+
+  it('owner resolves to every key and ignores overrides', async () => {
+    const keys = await svc({
+      userOverrides: {
+        [USER]: [{ permission_key: 'pos.sell', action: 'DENY' }],
+      },
+    }).getEffectiveKeysForUser(USER, TENANT, 'owner');
     expect(keys.sort()).toEqual(['expenses.view', 'orders.view', 'pos.sell']);
   });
 });

@@ -108,18 +108,21 @@ export class PermissionsService {
     return granted.has(permissionKey);
   }
 
-  // Effective key list for ONE user: union over every role the user holds via
-  // user_roles (custom roles included), or [primaryRole] when it holds none,
-  // with tenant overrides and per-user overrides merged exactly as
-  // hasPermissionForUser does. For clients that display/cache a user's
+  // Effective key list for ONE user, for clients that display/cache a user's
   // permissions (GET /auth/me); enforcement still goes through the guards.
+  // Roles considered: the primary role plus every role held via user_roles
+  // (custom roles included). Grants are unioned across those roles and the
+  // per-user overrides are merged on top in the same pass (getGrantedSetForUser),
+  // so a DENY removes a key whichever role granted it. Owner is forced to every
+  // key and never affected by overrides, same as hasPermissionForUser.
   async getEffectiveKeysForUser(
     userId: string,
     tenantId: string | null | undefined,
     primaryRole: string,
   ): Promise<string[]> {
     const held = await this.fetchUserRoleNames(userId);
-    const roles = held.length > 0 ? held : [primaryRole];
+    const roles = Array.from(new Set([primaryRole, ...held]));
+    if (roles.includes('owner')) return this.resolveGrantedKeys('owner', tenantId);
     const granted = await this.getGrantedSetForUser(userId, roles, tenantId);
     return Array.from(granted);
   }

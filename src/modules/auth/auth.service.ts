@@ -902,7 +902,7 @@ export class AuthService {
         this.getTenantFeatures(user.tenant_id),
         this.getTenantBusinessType(user.tenant_id),
       ]);
-    const permissions = await this.withHeldRolePermissions(
+    const permissions = await this.resolveMePermissions(
       user,
       basePermissions,
     );
@@ -923,22 +923,21 @@ export class AuthService {
     };
   }
 
-  // Additive: base-role keys stay exactly as before; keys granted through
-  // custom roles (user_roles / tenant_role_permissions) are unioned on top, so
-  // a user whose base role is 'none' gets the custom role's permissions.
-  // Best-effort: if the extra lookup fails, /auth/me still answers with the
-  // base permissions rather than failing the whole call.
-  private async withHeldRolePermissions(
+  // The effective set (primary role + held roles + tenant overrides + per-user
+  // overrides, DENY applied) is the single source of truth. It is NOT unioned
+  // with the base-role keys: that would re-add a key removed by a DENY. Only if
+  // the lookup fails does /auth/me answer with the plain base-role keys rather
+  // than failing the whole call.
+  private async resolveMePermissions(
     user: { id: string; role: string; tenant_id: string | null },
     base: string[],
   ): Promise<string[]> {
     try {
-      const effective = await this.permissionsService.getEffectiveKeysForUser(
+      return await this.permissionsService.getEffectiveKeysForUser(
         user.id,
         user.tenant_id,
         user.role,
       );
-      return Array.from(new Set([...base, ...effective]));
     } catch {
       return base;
     }
