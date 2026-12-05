@@ -24,6 +24,8 @@ describe('PermissionGuard — Phase C shadow mode', () => {
   it('superadmin bypasses everything without ever calling PermissionsService', async () => {
     const permissionsService = {
       hasPermission: jest.fn(),
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn(),
     };
     const guard = new PermissionGuard(
@@ -45,6 +47,8 @@ describe('PermissionGuard — Phase C shadow mode', () => {
   it('owner is granted by both legacy and hybrid paths — no divergence, still enforced via legacy in shadow mode', async () => {
     const permissionsService = {
       hasPermission: jest.fn().mockResolvedValue(true),
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn().mockResolvedValue(true),
     };
     const guard = new PermissionGuard(
@@ -64,11 +68,13 @@ describe('PermissionGuard — Phase C shadow mode', () => {
       'owner',
       'expenses.view',
       TENANT_A,
+      '1:1',
     );
     expect(permissionsService.hasPermissionForUser).toHaveBeenCalledWith(
       'owner-1',
       'expenses.view',
       TENANT_A,
+      '1:1',
     );
     expect(loggerWarnSpy).not.toHaveBeenCalled();
   });
@@ -76,6 +82,8 @@ describe('PermissionGuard — Phase C shadow mode', () => {
   it('logs a divergence warning but still enforces the LEGACY result while ENFORCE_HYBRID_PERMISSIONS is unset', async () => {
     const permissionsService = {
       hasPermission: jest.fn().mockResolvedValue(true), // legacy says granted
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn().mockResolvedValue(false), // hybrid disagrees
     };
     const guard = new PermissionGuard(
@@ -103,6 +111,8 @@ describe('PermissionGuard — Phase C shadow mode', () => {
     process.env.ENFORCE_HYBRID_PERMISSIONS = 'true';
     const permissionsService = {
       hasPermission: jest.fn().mockResolvedValue(true), // legacy would grant
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn().mockResolvedValue(false), // hybrid denies
     };
     const guard = new PermissionGuard(
@@ -124,6 +134,8 @@ describe('PermissionGuard — Phase C shadow mode', () => {
   it('a thrown error inside hasPermissionForUser never breaks real enforcement (falls back to legacy, no crash)', async () => {
     const permissionsService = {
       hasPermission: jest.fn().mockResolvedValue(true),
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn().mockRejectedValue(new Error('boom')),
     };
     const guard = new PermissionGuard(

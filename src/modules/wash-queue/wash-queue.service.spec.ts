@@ -21,6 +21,8 @@ const job = (status: WashJob['status']): WashJob =>
     id: 'j1',
     tenant_id: 't1',
     branch_id: 'b1',
+    stage_key: null,
+    stage_started_at: null,
     order_id: null,
     customer_id: null,
     plate: 'ABC 1',
@@ -75,6 +77,8 @@ describe('WashQueueService', () => {
       create: jest.fn(),
       transition: jest.fn(),
       assign: jest.fn(),
+      assignChecked: jest.fn(),
+      autoAssign: jest.fn().mockResolvedValue(0),
       markNotified: jest.fn().mockResolvedValue(undefined),
       listBoard: jest.fn(),
       findOne: jest.fn(),
@@ -182,7 +186,7 @@ describe('WashQueueService', () => {
       svc.create(tenant, { branch_id: 'b', plate: 'X' }, mgr),
     ).rejects.toBeInstanceOf(BadRequestException);
 
-    repo.assign.mockRejectedValue({
+    repo.assignChecked.mockRejectedValue({
       code: 'P0001',
       message: 'WASH_JOB_NOT_FOUND: wash job not found',
     });

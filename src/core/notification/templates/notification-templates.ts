@@ -54,7 +54,11 @@ export function buildNotificationTemplate(
     const v = data.total ?? data.opening_cash;
     if (v !== undefined && v !== null && v !== '') derived.amount = v;
   }
-  const mergedData: Record<string, unknown> = { ...defaults, ...derived, ...data };
+  const mergedData: Record<string, unknown> = {
+    ...defaults,
+    ...derived,
+    ...data,
+  };
 
   const localeKey = typeKeyMap[type];
   if (!localeKey) {

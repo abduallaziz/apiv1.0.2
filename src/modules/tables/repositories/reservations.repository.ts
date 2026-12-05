@@ -20,12 +20,16 @@ export class ReservationsRepository {
     tenantId: string,
     filters: { tableId?: string; from?: string; to?: string; status?: string },
     branchId?: string | null,
+    excludeDeleted = false,
   ) {
     let q = this.supabase
       .from('table_reservations')
       .select(branchId ? SELECT.replace('tables(', 'tables!inner(') : SELECT)
       .eq('tenant_id', tenantId)
       .order('reservation_time', { ascending: true });
+    // engine soft-deletes (phase 3). Only filtered for activated tenants: the column does not
+    // exist before migration 341 (stage B), and legacy rows are never soft-deleted.
+    if (excludeDeleted) q = q.is('deleted_at', null);
     // branch isolation: a reservation belongs to the branch of its table
     if (branchId) q = q.eq('tables.branch_id', branchId);
     if (filters.tableId) q = q.eq('table_id', filters.tableId);
@@ -40,12 +44,13 @@ export class ReservationsRepository {
     );
   }
 
-  async findById(id: string, tenantId: string, branchId?: string | null) {
+  async findById(id: string, tenantId: string, branchId?: string | null, excludeDeleted = false) {
     let q = this.supabase
       .from('table_reservations')
       .select(branchId ? SELECT.replace('tables(', 'tables!inner(') : SELECT)
       .eq('id', id)
       .eq('tenant_id', tenantId);
+    if (excludeDeleted) q = q.is('deleted_at', null);
     if (branchId) q = q.eq('tables.branch_id', branchId);
     const { data, error } = await q.maybeSingle();
     if (error) throw error;

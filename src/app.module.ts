@@ -44,6 +44,8 @@ import { CustomersModule } from './modules/customers/customers.module';
 import { HrModule } from './modules/hr/hr.module';
 import { AccessControlModule } from './modules/access-control/access-control.module';
 import { TablesModule } from './modules/tables/tables.module';
+import { BookingModule } from './modules/booking/booking.module';
+import { WhatsAppModule } from './modules/whatsapp/whatsapp.module';
 import { CouponsModule } from './modules/coupons/coupons.module';
 import { RewardsModule } from './modules/rewards/rewards.module';
 import { NotePresetsModule } from './modules/note-presets/note-presets.module';
@@ -132,6 +134,8 @@ import { RootController } from './root.controller';
     HrModule,
     AccessControlModule,
     TablesModule,
+    BookingModule,
+    WhatsAppModule,
     CouponsModule,
     RewardsModule,
     NotePresetsModule,

@@ -96,6 +96,11 @@ export class AccessControlService {
           `A role named "${trimmed}" already exists for this tenant`,
         );
       }
+      if (err instanceof Error && err.message === 'RESERVED_ROLE_NAME') {
+        throw new ConflictException(
+          `"${trimmed}" is reserved for a system role; choose another name`,
+        );
+      }
       throw err;
     }
 

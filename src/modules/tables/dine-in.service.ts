@@ -15,6 +15,8 @@ import { TenantsRepository } from '../tenants/repositories/tenants.repository';
 import { AuditService } from '../../core/audit/audit.service';
 import { PriceResolutionService } from '../../core/pricing/price-resolution.service';
 import { TenantContext } from '../../core/tenant/tenant-context';
+import { BookingEngineRepository } from '../booking/booking-engine.repository';
+import { bookingErrorCode, mapBookingError } from '../booking/booking-errors';
 import { AddDineInItemsDto } from './dto/add-dine-in-items.dto';
 import { CheckoutDineInDto } from './dto/checkout-dine-in.dto';
 import { DineInOrderRow } from './tables.types';
@@ -33,6 +35,7 @@ export class DineInService {
     private readonly auditService: AuditService,
     private readonly priceResolutionService: PriceResolutionService,
     @Optional() private readonly branchRefs?: BranchReferenceValidator,
+    @Optional() private readonly bookingEngine?: BookingEngineRepository,
   ) {}
 
   /** Branch isolation: a table of another branch behaves as if it did not exist (no-op flag-off). */
@@ -67,7 +70,8 @@ export class DineInService {
         cashierId,
       );
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '';
+      const message = err instanceof Error ? err.message : (err as { message?: string })?.message ?? '';
+      if (bookingErrorCode(message)) throw mapBookingError({ message });
       if (message.includes('not available')) {
         throw new BadRequestException(message);
       }
@@ -194,7 +198,20 @@ export class DineInService {
       userId,
     );
     if (result === 'no_open_order') {
-      throw new NotFoundException('No open order for this table');
+      // Booking engine (phase 3): on an activated tenant a paid table stays occupied until the
+      // customer leaves — releasing it now ends the session and starts cleaning.
+      const sessionId = this.bookingEngine && (await this.bookingEngine.isActivated(tenant.tenantId))
+        ? await this.bookingEngine.activeSessionForTable(tenant.tenantId, tableId)
+        : null;
+      if (!sessionId) throw new NotFoundException('No open order for this table');
+      await this.bookingEngine.rpc('fn_booking_end_session', {
+        p_tenant: tenant.tenantId, p_session: sessionId, p_actor: userId, p_force: false,
+      });
+      await this.auditService.log({
+        tenant_id: tenant.tenantId, actor_id: userId, actor_role: actorRole, action: 'dine_in.release',
+        resource_type: 'table', resource_id: tableId, branch_id: table.branch_id, ip_address: '', device: '',
+      });
+      return { table_id: tableId, status: 'cleaning' };
     }
     if (result === 'has_items') {
       throw new BadRequestException(

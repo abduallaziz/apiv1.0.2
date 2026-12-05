@@ -105,7 +105,12 @@ describe('TenantThrottlerGuard.shouldSkip', () => {
 });
 
 describe('RBAC bypass for QA tenant (T4-B)', () => {
-  const perms = { hasPermission: jest.fn(), hasPermissionForUser: jest.fn() };
+  const perms = {
+    hasPermission: jest.fn(),
+    hasPermissionForUser: jest.fn(),
+    revisionToken: jest.fn().mockResolvedValue('1:1'),
+    isUserActive: jest.fn().mockResolvedValue(true),
+  };
   const logger = { warn: jest.fn(), error: jest.fn() } as never;
   const user = (tenant: string) =>
     ({

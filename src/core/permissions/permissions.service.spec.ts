@@ -228,6 +228,11 @@ describe('PermissionsService — S5 Stage B (per-permission merge)', () => {
       systemRoleIds: { manager: MANAGER_ROLE_ID },
       overrides: {},
     });
+    // Final Closure 2026-12-01: keys are fenced by the permission revision
+    // token (fn_notify_perm_revision) under the 'permissions:v2' namespace
+    Object.assign(supabase, {
+      rpc: jest.fn(() => Promise.resolve({ data: '7:3', error: null })),
+    });
     const cache = buildNoopCache();
     const svc = new PermissionsService(supabase as any, cache);
 
@@ -235,12 +240,12 @@ describe('PermissionsService — S5 Stage B (per-permission merge)', () => {
     await svc.hasPermission('manager', 'expenses.view', null);
 
     expect(cache.set).toHaveBeenCalledWith(
-      `permissions:tenant:${TENANT_A}:role:manager`,
+      `permissions:v2:rev:7:3:tenant:${TENANT_A}:role:manager`,
       expect.any(Array),
       600,
     );
     expect(cache.set).toHaveBeenCalledWith(
-      'permissions:role:manager',
+      'permissions:v2:rev:7:3:role:manager',
       expect.any(Array),
       600,
     );
@@ -254,6 +259,8 @@ describe('PermissionsService — S5 Stage B (per-permission merge)', () => {
       from: jest.fn(() => {
         throw new Error('DB should not be queried on a cache hit');
       }),
+      // the revision token (fence) is the only read on a hit
+      rpc: jest.fn(() => Promise.resolve({ data: '7:3', error: null })),
     };
 
     const svc = new PermissionsService(supabase as any, cache);

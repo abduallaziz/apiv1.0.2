@@ -7736,3 +7736,168 @@ On the deployed demo a device was registered (Main Branch, sandbox, test seller,
 <!-- SESSION-RELEASE-2026-11-12 -->
 ## Full session release documented (2026-11-12): see docs/RELEASE_2026-11-12.md + docs/ZATCA_IMPLEMENTATION.md
 Everything shipped this session (both repos, merged to main + deployed): ZATCA phase 2 (sandbox-validated, demo live), invoice designer v2, sequential invoice numbers, simplified expenses section, kitchen auto-print switch, dashboard-follows-selected-branch, receipt tax-mode line removed, design docs + go-live runbook. All pending branches merged in order with no conflicts; API 815 specs green. Railway demo env set (ZATCA_ENABLED/GATEWAY/KEY_ENC_KEY). Full changelog in docs/RELEASE_2026-11-12.md; ZATCA deep reference in docs/ZATCA_IMPLEMENTATION.md.
+
+
+# 126. Wash queue v2 — settings, stations, automatic assignment, customer tracking — November 17, 2026
+
+**Approval:** owner message "Approved – Proceed with Implementation" (2026-11-17). Design: `docs/DESIGN_WASH_QUEUE_STAGES_TRACKING.md` (this section records what was implemented; nothing from the design was removed).
+
+**Implemented (API):**
+- Migrations **320** (`queue_settings`, `wash_stage_settings`, `fn_wash_queue_settings`, `fn_wash_stage_next`), **321** (`wash_jobs.stage_key/stage_started_at`, `wash_stage_runs`, `fn_wash_pick_free_worker`, `fn_wash_auto_assign_job`, `fn_wash_auto_assign`, `fn_wash_claim_stage`, `fn_wash_finish_stage`, `fn_wash_assign_checked`; `fn_wash_job_transition` and `fn_wash_job_assign` replaced with the same signatures), **322** (`work_stations`), **323** (`order_tracking_tokens`, `tracking_push_subscriptions`).
+- Worker availability reuses `attendance_records` (an open check-in of the branch = present); no new presence table. A worker = `users.role = 'worker'`, active.
+- Rules enforced in SQL: one owner per order per stage; a free worker is present, under `max_open_per_worker`, and sorted fewest open orders, longest idle, random on ties; no free worker leaves the order unassigned and the next pass (after create / ready / cancel / finish stage / unassign) gives it to the first worker who frees up, oldest first; manual assignment only for `manual_assign_roles`; a station claim never takes an order owned by someone else; `WASH_WORKER_REQUIRED` when the tenant requires a worker and none can be found. New stable errors: `WASH_ALREADY_CLAIMED` (409), `WASH_WORKER_AT_CAPACITY` (409), `WASH_NOT_OWNER` (403), `WASH_ROLE_NOT_ALLOWED` (403), `WASH_STATION_DISABLED`, `WASH_WORKER_REQUIRED` (400).
+- Endpoints (`/wash-queue`): `GET/PATCH settings`, `PUT stages`, `GET/POST stations`, `PATCH/DELETE stations/:id`, `GET station/:id`, `POST auto-assign`, `POST :id/claim`, `POST :id/finish-stage`, `POST :id/tracking`; the board now returns `stage_key` and `worker_name`. Public (no auth, throttled, ETag): `GET /public/track/:token`, `POST /public/track/:token/push-subscription`.
+- Tracking: only the SHA-256 hash of a 32-byte token is stored; the public view shows tenant name, order number, masked plate and the stage timeline only; unknown/revoked/expired links are the same 404; after delivery or cancellation the link lives `tracking_expiry_hours` (default 6).
+- Web Push: `WebPushCarReadyNotifier` (npm `web-push`) sends once when the job reaches ready; needs `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, and `PUBLIC_WEB_URL` for the QR link. Without the keys only the log line runs. No third-party service account is needed.
+- Tests: `tracking.service.spec.ts` (unit), `wash-queue.service.spec.ts` updated, `wash-queue-stages.regression.spec.ts` (6 DB scenarios, passing on the local test DB). Migrations were applied to the LOCAL test database only; **they have not been applied to the shared/production Supabase project** (needs the owner's go-ahead and the usual `npm run migrate`).
+
+**Not done / follow-ups:** Android and web consumers bind to this contract (Android still runs on fake repositories); the owner's queue-settings page on the web; attendance check-in does not yet trigger an auto-assign pass (the next queue event does).
+
+## Booking engine — Phase 3 server (2026-11-28) — implemented on dev/test only, NOT deployed
+Design `docs/DESIGN_BOOKING_ENGINE_PHASE3.md` v3 approved ("Approved – Proceed with Implementation", 2026-11-28, dev/test scope only).
+- Migrations `migrations_pending/340–346_booking_*` (renumbered from the planned 324–330: 324–326 were already used in the local test DB by other work). Applied ONLY to throw-away local databases created by the specs; never to sefay_test, staging or production.
+- New `src/modules/booking` (+ `/booking/*` endpoints, tick scheduler gated by `BOOKING_TICK_ENABLED`); legacy reservations/waitlist/dine-in services route through the engine only for tenants with `engine_activated_at` (permanent); per-user realtime token with `branch_ids`/`all_branches` (deny by default).
+- Tests: engine integration 45/45 (x3 runs), API compat 9/9, booking unit 25/25, full unit suite 1222/1222. Full integration suite: 8 suites failing outside booking scope (env fixtures: empty suppliers, 320–323 not on sefay_test) — pre-existing, untouched.
+- Report: `docs/BOOKING_PHASE3_REPORT.md`. Production rollout needs a separate owner approval.
+
+## WhatsApp — Phase B financial engine (2026-11-29) — implemented on dev/test only, NOT deployed
+Design `docs/DESIGN_WHATSAPP_PHASE5.md` v4.2 approved for phase B only ("Approved – Proceed with Implementation", 2026-11-29).
+- Migrations `migrations_pending/347, 348, 349, 352` (350/351 reserved for phase C). Applied ONLY to throw-away local databases created by the spec; never to sefay_test, staging or production.
+- New `src/modules/whatsapp` (wallet / packages / mock purchases / refunds / usage + superadmin admin API). Mock payment provider only; `WHATSAPP_ENV=live` refuses every money op; daily verify job gated by `WHATSAPP_VERIFY_ENABLED`. No messaging, no Meta, no change to bookings/tables/queues/wash.
+- Tests: financial integration 42/42, WhatsApp unit 26/26, full unit suite 1248/1248, tsc + lint clean. Booking engine 45/45 + compat 9/9 + reservations regression re-run green with the new migrations.
+- Report: `docs/WHATSAPP_PHASE_B_REPORT.md`. Phase C and any production step need separate owner approval.
+- **CLOSED 2026-11-29** (owner-reviewed): closing checks in report §8–§9.
+  - Wash-queue spec failures proven to be the missing 320–323 on sefay_test: the control copy with 320–323 + 347–352 passes 6/6.
+  - The API boots with WhatsAppModule and no wa migrations: /whatsapp returns 503 WA_NOT_DEPLOYED, the rest of the API is unaffected.
+  - Security hardening: definer search_path is `pg_catalog, public, pg_temp`; internal fn_wa__* and trigger functions have no EXECUTE for any role; integrity_fix rows need an open same-tenant incident.
+  - Final run: unit 1252/1252, tsc clean, WhatsApp production code lint clean, integration 46/46.
+  - Function count is 34 (an earlier "44" was a counting error).
+
+## WhatsApp — Phase C messaging engine (2026-11-29) — implemented on dev/test only, NOT deployed
+Approved ("Approved – Proceed with Implementation", 2026-11-29, phase C only).
+- Migrations `migrations_pending/350, 351`. Applied ONLY to throw-away local databases; never to sefay_test, staging or production.
+- New `src/modules/whatsapp/messaging/*`:
+  - WhatsAppEvents, MessagingService, FakeWhatsAppProvider, SendWorker (BullMQ `whatsapp-send`), WaDispatchScheduler/ReconcileJob (gated by `WHATSAPP_WORKER_ENABLED`).
+  - Fake webhook (dev/test only, gated by `WHATSAPP_FAKE_WEBHOOK_SECRET`).
+  - Consent, event catalog per activity, templates, account state.
+  - WhatsAppCarReadyNotifier (written, NOT bound: binding needs a one-line change in the other session's WashQueueModule — awaiting owner approval).
+- Booking hook: exception-safe AFTER INSERT trigger on `booking_events` (reservation.create/edit, waitlist.call); it can never fail a booking.
+- Tests:
+  - Messaging integration 38/38, financial (B) 46/46, booking engine + compat + reservations 141/141 combined run.
+  - Wash-queue control copy (320–323 + 347–352) 6/6.
+  - Unit 1268/1268, tsc + production lint clean.
+- Report: `docs/WHATSAPP_PHASE_C_REPORT.md`. Phase D and any production step need separate owner approval.
+
+## Unified multi-channel notifications (2026-11-29) — implemented on dev/test only, NOT deployed
+- Approved with the exact phrase. Design: `docs/DESIGN_UNIFIED_NOTIFICATIONS.md` (§13 = final implementation decisions). Report: `docs/NOTIFICATIONS_UNIFIED_REPORT.md`.
+- Migrations (pending, applied ONLY on throw-away local DBs):
+  - `353_whatsapp_void_staff_audience.sql`: `fn_wa_message_void`, message audience customer/staff, staff WhatsApp settings/targets/self-verified consent (OFF by default), staff monthly cap, re-check inside the engine at send start, usage report, permission `whatsapp.staff.manage`.
+  - `354_notification_orchestrator.sql`: notify.* events on the existing `domain_events_outbox`, routes, tenant channel toggles, per-channel dispatch rows with a shared atomic claim (legacy path and orchestrator), Web Push delivery records (unknown), recovery from `booking_events` / `wash_jobs`, DB-driven tick.
+- Code:
+  - `src/core/notification/orchestrator/*` (orchestrator, adapters, repository, generic `NotifyingCarReadyNotifier`), `src/core/notification/channels/web-push.sender.ts` (core Web Push), `src/core/outbox/outbox-consumers.ts` + consumer hook in `outbox.processor.ts`.
+  - Everything is OFF by default: `notification_platform.emit_enabled=false`, `NOTIFY_ORCHESTRATOR_ENABLED` unset, staff WhatsApp has no row (= OFF); the 351 legacy booking path stays on.
+- Tests:
+  - notifications 37/37; WhatsApp B 46/46 and C 41/41; booking + wash combined run 178/178; unit 1268/1268; tsc clean; lint clean on the new code.
+  - Full integration run on the shared `sefay_test`: 8 suites fail (purchasing, warehouse, scanner, wms, inventory-rules) for missing fixture rows, plus wash-queue-stages for the missing 320–323 migrations. None touches the notification code, and 353/354 are not applied on that DB.
+- PENDING (another session's files, not touched):
+  - bind `CAR_READY_NOTIFIER` to `NotifyingCarReadyNotifier` in `src/modules/wash-queue/wash-queue.module.ts`;
+  - optionally make `web-push-car-ready.notifier.ts` delegate to the core `WebPushSender`.
+- Phase D (WhatsApp screens) and any production/staging step need separate owner approval.
+
+## Unified notifications — closure corrections (2026-11-29) — dev/test only, NOT deployed
+- Report: `docs/NOTIFICATIONS_UNIFIED_CLOSURE.md`. New migration `355_notification_closure.sql`:
+  - persistent recovery checkpoints + gap tracking (no 24 h window; starts at activation; validity counts from the event time);
+  - in-app recipients decided at send time by the real permission engine (`recipient-authorizer.ts` -> `resolveUserPermission`);
+  - unique in-app dispatch key on `notifications`;
+  - staff WhatsApp only changeable by tenant members (superadmin may only stop it);
+  - one lock shared by staff-cap changes and reservations.
+- Tests:
+  - notifications 50/50, WhatsApp B 46/46 and C 41/41, booking 54/54, unit 1268/1268; tsc + lint clean.
+  - The 44 shared-DB failures are identical in baseline vs current (alternated baseline -> current -> baseline): pre-existing, no regression.
+- PENDING: wash binding (coordination request sent to the wash session; no confirmation, its files untouched). Launch conditions are listed in the closure report §9.
+
+## Unified notifications — final-acceptance items (2026-11-30) — dev/test only, NOT deployed
+- `356_notification_wash_recovery.sql`: wash car-ready recovery is now state-based (cars currently 'ready', after activation, without a notify event; partial index `idx_wash_jobs_notify_ready`) — no time window; late commit (30 min), rollback, delivered car, 72 h outage, re-runs tested (#W, 5 tests).
+- Regression evidence redone with Jest `--json`: per failing test (file, full name, error type, reason) baseline vs current x2 = 0 differences; extractor validated (count cross-check vs numFailedTests + negative control). Limits documented (shared DB; baseline is not a historical snapshot, compensated by findRelatedTests showing no import link).
+- In-app benchmark 100/500/1000 staff: fan-out 3 queries; send ~7.2 queries and ~7 ms per in-app row (linear, N+1 per row), backlog drains to 0; no optimisation done (batching proposal needs approval).
+- Notifications spec 59/59. Wash binding still PENDING (no confirmation from the wash session; its files untouched). Phase D not started. Report: `docs/NOTIFICATIONS_UNIFIED_CLOSURE.md` §12.
+
+## Notification performance — design only (2026-11-30), awaiting approval
+- Owner accepted 353–356 for dev/test (wash binding still pending). Design `docs/DESIGN_NOTIFICATION_PERFORMANCE.md`: batch effective permission resolution inside PermissionsService (pure merge functions shared with the single path, additive API, fresh mode, no new cache) + batched claim/insert/finish (future 357) + bounded parallelism + per-tenant quota. Recommendation: option 4 in two approved stages (P1 permissions, P2 notifications). No code/migrations written.
+
+## Notification performance — P1 implemented (2026-11-30) — dev/test only, P2 NOT started
+- `PermissionsService.resolveForUsers(tenantId, userIds, key, { freshness: 'cached'|'fresh' })` + pure shared rules in `src/core/permissions/permission-decision.ts` (single path refactored onto them; no signature/behaviour change; private readers gained an opt-in `strict` flag used only by the batch path).
+- Differential vs a frozen pre-P1 copy (`__tests__/baseline/`): 3,360 + 1,680 checks, 0 mismatches (shadow + enforced hybrid, cold + warm caches, fresh). Batch is fail-closed and membership-aware (stricter only toward deny; documented).
+- Measured (hybrid on): 5,000 users single cold 24,884 queries / 17.3 s vs batch fresh 103 queries / 0.10 s. Spec `permissions-batch.integration.spec.ts` 25/25; unit 1268/1268; notifications 59/59; WA B 46/46, C 41/41; booking 54/54; tsc clean.
+- Notifications still use the single path. Permission Revision study + P2 design fixed in `docs/DESIGN_NOTIFICATION_PERFORMANCE.md` §10. Report: `docs/NOTIFICATION_PERFORMANCE_P1_REPORT.md`. P2 / migration 357 need separate approval.
+
+### 2026-12-01 — Notification Performance P2 (dev/test only)
+- **What:** migration 357 + `NotificationBatchDispatcher`, behind `NOTIFY_BATCH_DISPATCH_ENABLED`, which is OFF by default.
+- **How it works:**
+  - **Permissions:** `resolveForUsers(fresh)`, with a per-tenant Permission Revision. Triggers cover every table the engine reads, and a row lock on the counter is the guarantee point.
+  - **Claim:** lease + fencing token, with a per-tenant quota and one live batch per tenant, enforced in SQL.
+  - **Delivery:** one transaction per chunk; membership is re-checked in SQL; `ON CONFLICT` prevents duplicates.
+  - **Channels:** in_app only. WhatsApp and Web Push are unchanged.
+- **Tests:**
+
+  | Suite | Result |
+  |---|---|
+  | P2 | 21/21 + 8 performance |
+  | P1 | 25/25 |
+  | Unified notifications | 59/59 |
+  | WhatsApp B | 46/46 |
+  | WhatsApp C | 41/41 |
+  | Booking | 54/54 |
+  | Unit | 1268/1268 |
+  | tsc and lint | clean |
+
+- **Performance:** queries per notification dropped from about 6 to 0.03–0.13. At 50,000 notifications: 24 s vs 462–717 s. Small tenants: p50 2.8 s vs ~417 s.
+- **Security finding:** the single path ignores DENY when the override read fails. Reproduced and reported separately in `docs/SECURITY_FINDING_PERMISSION_OVERRIDE_READ.md`. **Not fixed**; needs separate approval.
+- **Not applied** to sefay_test, staging or production. Phase D not started. Next stage waits for approval. Report: `docs/NOTIFICATION_PERFORMANCE_P2_REPORT.md`.
+
+
+### 2026-12-01 — Permission Security Hardening (dev/test only)
+- **What:** the single permission path is now fail-closed. It closes `docs/SECURITY_FINDING_PERMISSION_OVERRIDE_READ.md`.
+- **Engine changes** (`permissions.service.ts` + `permission-resolution.util.ts`, no new engine, `permission-decision.ts` unchanged):
+  - **Reads:** every read is strict. An error, an invalid or partial payload, or a rejected promise throws `PermissionUnavailableError` (503, generic body).
+  - **Cache:** nothing is cached from a failed read.
+  - **Enforced hybrid:** no longer falls back to legacy on error.
+  - **Invalidation:** `invalidateRole` also clears the tenant's merged user caches.
+- **Audit:** found F1–F9 and C1. F3b (a role lookup answering `null` without an error) is left as before and documented: a rule for it broke 7 existing customers tests, so it was removed rather than editing those tests.
+- **Tests:**
+
+  | Suite | Result |
+  |---|---|
+  | Hardening (new) | 34/34 |
+  | P1 | 25/25 |
+  | P2 | 29/29 (FINDING flipped as planned) |
+  | Notifications | 59/59 (fake cache got `delByPrefix`, no assertion changed) |
+  | WhatsApp B | 46/46 |
+  | WhatsApp C | 41/41 |
+  | Booking | 45 + 9 |
+  | Unit | 1268/1268 |
+  | tsc and lint on changed files | clean |
+
+- **Fault matrix:** 3,510 calls, 0 over-grants after the fix vs 65 over-grants with the pre-fix engine.
+- **P2 review:** a hard `DELETE FROM users` during delivery gives a deadlock (40P01). The delivery is the aborted side and is retried, so the outcome is safe; documented. Migration 357 has no conflict in `C:\sefay-wp-a` (read-only check). `wt/feat-inventory` 350–352 collides with the WhatsApp 350–352 in this repo.
+- **Deploy note:** flush `permissions:*` after deploying (or wait 600 s).
+- No migration, no API, DTO or JWT change. Report: `docs/PERMISSION_SECURITY_HARDENING_REPORT.md`. Waiting for approval.
+
+### 2026-12-01 — Permission Security Final Closure (dev/test only)
+- Missing role row: no vulnerability. FK RESTRICT on tenant_role_permissions/user_roles -> roles proves "no row" is legitimate; F3b residual closed, no code change.
+- Cache race PROVEN (9/15 stale-ALLOW scenarios before the fix) and fixed: permission cache keys fenced by the P2 revision token (`permissions:v2:rev:<token>:...`, read before any permission data; unreadable token = no cache). Depends on pending migration 357. +2 small DB reads per warm guard check (measured).
+- P2 deadlock 40P01 (hard user delete): real deadlock reproduced; dispatcher now releases a failed group at once (backoff + max_attempts) instead of waiting for the lease.
+- 350–352 inventory/WhatsApp number conflict documented with a renumbering plan (inventory -> 358–360), nothing changed.
+- Regression all green (unit 1268/1268, hardening 34, P1 25, P2 31, races 15, notifications 59, WA B 46, WA C 41, booking 45+9, tsc clean).
+- Report: `docs/PERMISSION_SECURITY_FINAL_CLOSURE.md`. Waiting for approval.
+
+### 2026-12-03 — Permission Final Closure follow-up (dev/test only, nothing deployed)
+- Approved ("Approved – Proceed with Implementation"), three items, no deployment. Report: `docs/PERMISSION_FINAL_CLOSURE_FOLLOWUP.md`.
+- **JWT window:** `PermissionsService.isUserActive` (active, not deleted, same tenant) is checked in `resolveUserPermission` before the bypass rules; cached only when active under a revision-fenced key, so deactivation / delete / tenant move is effective on the next request on every server. Unreadable = 503. Routes without `@RequirePermission` are NOT covered (residual, needs a decision).
+- **One revision token per request:** read once, shared by the active check, the legacy and the hybrid check (warm guard check = 1 token read + 0 users read).
+- **Reserved role names:** my migration 361 was WITHDRAWN; migration 324 (WP-A, `trg_roles_reserved_name_guard`, SQLSTATE 23514) is adopted instead; API maps it to 409. 324 not deployed.
+- Inventory migration renumbering (358–360) NOT done on purpose (inventory track; no real conflict).
+- Results: unit 1271/1271, tsc clean, new specs 8 + 6 + 3, races 15, hardening 34 (2 expectations updated for the intended change), P1 25, P2 31, notifications 59, WA B 46, WA C 41, booking engine 45. booking-api-compat 9/9. Docker froze the owner's machine, so the second half of the integration suites ran Docker-free: npm `embedded-postgres` + the official PostgREST 12.2.3 Windows binary (both in a scratch folder outside the project, stopped afterwards); `booking-api-compat` got an optional `POSTGREST_BIN` (Docker stays the default).
+- **2026-12-05 full integration sweep (Docker-free):** 64/72 DB spec files pass. Fixed along the way: cache-race test now accepts SQLSTATE 23001 or 23503 (RESTRICT reports differently across PostgreSQL versions); the scanner action-authorization regression spec stubs only the new `isUserActive` (synthetic actor, no users row). 8 regression specs (accounting-posting-engine, inventory-rules-13.6-fix, pending-258-265, unified-lead-time, warehouse-branch-required, agreements, amendments, releases) fail only because the fresh local database lacks the fixture rows of the old Docker one (suppliers, owners, items, warehouses) — no permission/role reference, no 357/361 on that database; to be re-run on the Docker database. JWT-window decision for routes without `@RequirePermission` postponed by the owner.
+- **2026-12-05 final verification (light stack, no Docker):** integration, all DB specs: 71 suites / 784 tests passed; tsc clean. The 8 earlier failures were local-DB environment gaps (server timezone UTC+3 vs UTC, branch name 'Main Branch', a supplier row, migrations 320-323 missing from the Docker-derived DB), fixed in the disposable local DB and in `light-db.mjs`; no code change. Details: `docs/PERMISSION_FINAL_CLOSURE_FOLLOWUP.md` sections 10-11.
+- **2026-12-05 follow-ups (owner approved, nothing deployed):** (1) JWT window closed on EVERY route at ~zero cost: JwtAuthGuard reads one Redis flag (`auth:revoked:<id>`), written when the API disables/deletes a user (UsersService.revokeAccess, superadmin toggleActive), cleared on re-enable; exact DB check on `@RequirePermission` routes unchanged. (2) Inventory migrations renumbered 350-353 -> 365-368 on branch feat/inventory-rewaa (staged, not committed; 57/57 specs on a fresh DB). (3) Deployment of 324/357 = plan only: `docs/DEPLOYMENT_PLAN_324_357.md` (357 requires 354-356 and, behind them, 340-353). Details: `docs/PERMISSION_FINAL_CLOSURE_FOLLOWUP.md` section 12.

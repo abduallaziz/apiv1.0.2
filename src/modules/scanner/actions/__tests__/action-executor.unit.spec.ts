@@ -55,6 +55,8 @@ describe('ActionExecutorService', () => {
     const granted = options.granted ?? true;
     const permissionsService = {
       hasPermission: jest.fn().mockResolvedValue(granted),
+      revisionToken: jest.fn().mockResolvedValue('1:1'),
+      isUserActive: jest.fn().mockResolvedValue(true),
       hasPermissionForUser: jest.fn().mockResolvedValue(granted),
     };
     const executor = new ActionExecutorService(
@@ -102,11 +104,13 @@ describe('ActionExecutorService', () => {
       'manager',
       'inventory.fulfill',
       'tenant-1',
+      '1:1',
     );
     expect(permissionsService.hasPermissionForUser).toHaveBeenCalledWith(
       'user-1',
       'inventory.fulfill',
       'tenant-1',
+      '1:1',
     );
   });
 

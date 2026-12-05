@@ -149,6 +149,14 @@ function fakeSupabase(fixtures: {
       rows = roles as unknown as Record<string, unknown>[];
     else if (table === 'user_roles')
       rows = userRoles as unknown as Record<string, unknown>[];
+    else if (table === 'users')
+      // active members of TENANT_A (isUserActive: JWT-window closure)
+      rows = ['owner-1', 'u1', 'u2'].map((id) => ({
+        id,
+        tenant_id: TENANT_A,
+        is_active: true,
+        deleted_at: null,
+      }));
     else rows = [];
 
     return rows.filter((row) =>

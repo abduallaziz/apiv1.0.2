@@ -89,6 +89,11 @@ describe('Action Framework authorization patch (Migration 13.21 Phase 7)', () =>
       del: () => Promise.resolve(undefined),
     } as unknown as RedisCacheService;
     permissionsService = new PermissionsService(supabase, passthroughCache);
+    // The actors here are synthetic (no rows in `users`, by design: this suite writes nothing).
+    // The "is this user still active" check (JWT-window closure, 2026-12-03) has its own
+    // integration spec on real users (permissions-jwt-window.integration.spec.ts); everything
+    // else in the permission decision below stays the REAL one.
+    jest.spyOn(permissionsService, 'isUserActive').mockResolvedValue(true);
 
     stubHandler = new StubHandler();
     const registry = {

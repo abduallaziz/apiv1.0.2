@@ -2,11 +2,13 @@ import { Injectable, Inject, NotFoundException } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
 import * as bcrypt from 'bcryptjs';
 import { SUPABASE_CLIENT } from '../../../shared/supabase/supabase.module';
+import { SessionRevocationService } from '../../../core/auth/session-revocation.service';
 
 @Injectable()
 export class AuthControlService {
   constructor(
     @Inject(SUPABASE_CLIENT) private readonly supabase: SupabaseClient,
+    private readonly sessionRevocation: SessionRevocationService,
   ) {}
 
   async getTenantOptions() {
@@ -72,6 +74,8 @@ export class AuthControlService {
       .eq('id', userId);
     if (error) throw new Error(error.message);
     if (!count) throw new NotFoundException('User not found');
+    if (isActive) await this.sessionRevocation.clear(userId);
+    else await this.sessionRevocation.revoke(userId);
     return { success: true };
   }
 

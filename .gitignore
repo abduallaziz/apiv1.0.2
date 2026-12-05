@@ -15,3 +15,4 @@ graphify-out/
 # meant to be versioned; testsprite_tests/ itself (the actual test files)
 # remains tracked.
 testsprite_tests/tmp/
+testsprite_tests\tmp\config.json

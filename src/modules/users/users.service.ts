@@ -17,6 +17,7 @@ import { AuditService } from '../../core/audit/audit.service';
 import { UserRole } from '../../shared/types/enums';
 import { BillingService } from '../../core/billing/billing.service';
 import { AuthService } from '../auth/auth.service';
+import { SessionRevocationService } from '../../core/auth/session-revocation.service';
 import { PermissionsService } from '../../core/permissions/permissions.service';
 import { BranchValidatorService } from '../../core/security/branch-validator.service';
 import {
@@ -48,6 +49,7 @@ export class UsersService {
     private readonly authService: AuthService,
     private readonly permissionsService: PermissionsService,
     private readonly branchValidator: BranchValidatorService,
+    private readonly sessionRevocation: SessionRevocationService,
   ) {}
 
   // NULL is the valid "Central user" value and must bypass validation —
@@ -68,6 +70,8 @@ export class UsersService {
     await Promise.all([
       this.usersRepository.revokeAttendanceAccess(id, tenantId),
       this.authService.revokeAllSessionsForUser(id, tenantId),
+      // already-issued access tokens stop working on the very next request
+      this.sessionRevocation.revoke(id),
     ]);
   }
 
@@ -284,6 +288,7 @@ export class UsersService {
     if (dto.is_active === false && existing.is_active !== false) {
       await this.revokeAccess(id, tenant.tenantId);
     }
+    if (dto.is_active === true) await this.sessionRevocation.clear(id);
     if (
       dto.attendance_enabled === false &&
       (existing as any).attendance_enabled !== false
@@ -514,6 +519,7 @@ export class UsersService {
     if (dto.is_active === false && existing.is_active !== false) {
       await this.revokeAccess(id, tenant.tenantId);
     }
+    if (dto.is_active === true) await this.sessionRevocation.clear(id);
 
     // Turning attendance off (independent of the employee's active/disabled status)
     // must revoke the link/device the same way — attendance is its own on/off

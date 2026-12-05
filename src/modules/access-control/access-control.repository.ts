@@ -125,6 +125,15 @@ export class AccessControlRepository {
       if (isUniqueViolation(error)) {
         throw new Error('DUPLICATE_ROLE_NAME');
       }
+      // trg_roles_reserved_name_guard (migration 324, WP-A): the name is reserved / belongs to a system role
+      if (
+        (error as { code?: string }).code === '23514' &&
+        /reserved for system roles/.test(
+          (error as { message?: string }).message ?? '',
+        )
+      ) {
+        throw new Error('RESERVED_ROLE_NAME');
+      }
       throw error;
     }
     return data;

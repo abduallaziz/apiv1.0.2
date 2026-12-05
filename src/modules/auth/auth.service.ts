@@ -188,6 +188,29 @@ export class AuthService {
     return `realtime-${tenantId}@internal.sefay.local`;
   }
 
+  // Booking engine phase 3 (owner-approved, design §8): branch-scoped realtime claims need one
+  // synthetic identity per USER (claims differ per user). Deny by default: a user with no branch
+  // gets branch_ids=[] and sees nothing branch-scoped, unless it explicitly holds
+  // branches.access_all (owner/superadmin always), which sets all_branches=true. Existing claims
+  // (tenant_id) are unchanged, so the tables/orders realtime policies behave exactly as before.
+  private realtimeEmailForUser(tenantId: string, userId: string): string {
+    return `realtime-${tenantId}-${userId}@internal.sefay.local`;
+  }
+
+  private async realtimeClaims(
+    tenantId: string,
+    scope: { userId: string; role: string; branchId: string | null },
+  ): Promise<{ tenant_id: string; branch_ids: string[]; all_branches: boolean }> {
+    if (scope.branchId) {
+      return { tenant_id: tenantId, branch_ids: [scope.branchId], all_branches: false };
+    }
+    const all =
+      scope.role === 'owner' || scope.role === 'superadmin'
+        ? true
+        : (await this.getUserPermissions(scope.role)).includes('branches.access_all');
+    return { tenant_id: tenantId, branch_ids: [], all_branches: all };
+  }
+
   /**
    * Mints a genuine Supabase Auth session tagged with app_metadata.tenant_id, used
    * purely so the browser's Supabase Realtime subscription can be authenticated —
@@ -204,15 +227,21 @@ export class AuthService {
    */
   private async mintRealtimeToken(
     tenantId: string | null,
+    scope?: { userId: string; role: string; branchId: string | null },
   ): Promise<string | null> {
     if (!tenantId) return null;
-    const email = this.realtimeEmailForTenant(tenantId);
+    const email = scope
+      ? this.realtimeEmailForUser(tenantId, scope.userId)
+      : this.realtimeEmailForTenant(tenantId);
 
     try {
+      const app_metadata = scope
+        ? await this.realtimeClaims(tenantId, scope)
+        : { tenant_id: tenantId };
       const { error: createErr } = await this.supabase.auth.admin.createUser({
         email,
         email_confirm: true,
-        app_metadata: { tenant_id: tenantId },
+        app_metadata,
       });
       // Idempotent: ignore "already exists" so this works both on first mint and
       // every subsequent one for the same tenant.
@@ -229,6 +258,10 @@ export class AuthService {
           email,
         });
       if (linkErr || !linkData?.properties?.hashed_token) return null;
+      // existing identity: refresh its claims (branch / permission may have changed since)
+      if (scope && createErr && linkData.user?.id) {
+        await this.supabase.auth.admin.updateUserById(linkData.user.id, { app_metadata });
+      }
 
       const { data: verifyData, error: verifyErr } =
         await this.realtimeAnonClient.auth.verifyOtp({
@@ -449,7 +482,11 @@ export class AuthService {
     const [permissions, features, realtime_token] = await Promise.all([
       this.getUserPermissions(user.role),
       this.getTenantFeatures(user.tenant_id),
-      this.mintRealtimeToken(user.tenant_id),
+      this.mintRealtimeToken(user.tenant_id, {
+        userId: user.id,
+        role: user.role,
+        branchId: user.branch_id ?? null,
+      }),
     ]);
 
     return {
@@ -704,7 +741,11 @@ export class AuthService {
       const [permissions, features, realtime_token] = await Promise.all([
         this.getUserPermissions(user.role),
         this.getTenantFeatures(tenant.id),
-        this.mintRealtimeToken(tenant.id),
+        this.mintRealtimeToken(tenant.id, {
+          userId: user.id,
+          role: user.role,
+          branchId: null,
+        }),
       ]);
 
       return {
@@ -840,7 +881,11 @@ export class AuthService {
         .from('device_sessions')
         .update({ last_active_at: new Date().toISOString() })
         .eq('id', session.id),
-      this.mintRealtimeToken(user.tenant_id),
+      this.mintRealtimeToken(user.tenant_id, {
+        userId: user.id,
+        role: user.role,
+        branchId: user.branch_id ?? null,
+      }),
     ]);
 
     return { access_token, refresh_token: new_refresh_token, realtime_token };

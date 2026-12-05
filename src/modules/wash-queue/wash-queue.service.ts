@@ -15,6 +15,12 @@ import { WashJob, WashQueueRepository } from './wash-queue.repository';
 import { CreateWashJobDto } from './dto/create-wash-job.dto';
 import { ChangeWashStatusDto } from './dto/change-status.dto';
 import {
+  CreateStationDto,
+  ReplaceStagesDto,
+  UpdateQueueSettingsDto,
+  UpdateStationDto,
+} from './dto/queue-v2.dto';
+import {
   toEnglishDigits,
   normalizePlate,
 } from '../customers/customer-normalize';
@@ -36,6 +42,18 @@ function mapDbError(err: unknown): never {
     }
     if (e.message.startsWith('WASH_REWASH_NOT_ALLOWED')) {
       throw new ForbiddenException(e.message);
+    }
+    if (
+      e.message.startsWith('WASH_ROLE_NOT_ALLOWED') ||
+      e.message.startsWith('WASH_NOT_OWNER')
+    ) {
+      throw new ForbiddenException(e.message);
+    }
+    if (
+      e.message.startsWith('WASH_ALREADY_CLAIMED') ||
+      e.message.startsWith('WASH_WORKER_AT_CAPACITY')
+    ) {
+      throw new ConflictException(e.message);
     }
     throw new BadRequestException(e.message);
   }
@@ -99,6 +117,7 @@ export class WashQueueService {
         notes: dto.notes ?? null,
       });
       await this.auditLog(tenant, actor, 'wash_job.create', job, null);
+      await this.autoPass(tenant, job.branch_id, actor.id);
       return job;
     } catch (err) {
       return mapDbError(err);
@@ -170,6 +189,7 @@ export class WashQueueService {
     if (job.status === 'ready') {
       job = await this.notifyReady(tenant, job);
     }
+    await this.autoPass(tenant, job.branch_id, actor.id);
     return job;
   }
 
@@ -222,17 +242,159 @@ export class WashQueueService {
       });
     }
     try {
-      const job = await this.repo.assign(
+      const job = await this.repo.assignChecked(
         tenant.tenantId,
         jobId,
         workerId,
         actor.id,
+        actor.role,
       );
       await this.auditLog(tenant, actor, 'wash_job.assign', job, null);
+      if (!workerId) await this.autoPass(tenant, job.branch_id, actor.id);
       return job;
     } catch (err) {
       return mapDbError(err);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // v2: settings, stages, stations, claim / finish, automatic assignment, tracking links
+  // ---------------------------------------------------------------------
+
+  private assertManager(actor: Actor) {
+    if (!['superadmin', 'owner', 'manager'].includes(actor.role)) {
+      throw new ForbiddenException('Only an owner or manager may change the queue configuration');
+    }
+  }
+
+  /** Gives unassigned orders of a branch to free workers. Never blocks the caller's action. */
+  private async autoPass(tenant: TenantContext, branchId: string, actorId: string | null) {
+    try {
+      await this.repo.autoAssign(tenant.tenantId, branchId, actorId);
+    } catch (err) {
+      this.logger.warn(`Auto-assign pass failed for branch ${branchId}: ${(err as Error).message}`);
+    }
+  }
+
+  async getSettings(tenant: TenantContext) {
+    const settings = await this.repo.getSettings(tenant.tenantId);
+    const stages = await this.repo.listStages(tenant.tenantId);
+    return {
+      ...settings,
+      stages: stages.length ? stages : [{ key: 'wash', label_ar: 'غسيل', label_en: 'Wash', sort_order: 1, is_active: true }],
+    };
+  }
+
+  async updateSettings(tenant: TenantContext, patch: UpdateQueueSettingsDto, actor: Actor) {
+    this.assertManager(actor);
+    const clean = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    await this.repo.saveSettings(tenant.tenantId, clean);
+    await this.audit.log({
+      tenant_id: tenant.tenantId, actor_id: actor.id, actor_role: actor.role, action: 'wash_queue.settings',
+      resource_type: 'queue_settings', resource_id: tenant.tenantId, after_data: clean,
+      ip_address: actor.ip, device: actor.device,
+    });
+    return this.getSettings(tenant);
+  }
+
+  async replaceStages(tenant: TenantContext, dto: ReplaceStagesDto, actor: Actor) {
+    this.assertManager(actor);
+    const keys = dto.stages.map((s) => s.key);
+    if (new Set(keys).size !== keys.length) throw new BadRequestException('Stage keys must be unique');
+    if (keys.some((k) => ['waiting', 'ready', 'delivered', 'cancelled'].includes(k))) {
+      throw new BadRequestException('waiting, ready, delivered and cancelled are system stages');
+    }
+    if (!dto.stages.some((s) => s.is_active !== false)) {
+      throw new BadRequestException('At least one work stage must be active');
+    }
+    await this.repo.replaceStages(
+      tenant.tenantId,
+      dto.stages.map((s) => ({ key: s.key, label_ar: s.label_ar, label_en: s.label_en, sort_order: s.sort_order, is_active: s.is_active !== false })),
+    );
+    return this.getSettings(tenant);
+  }
+
+  async listStations(tenant: TenantContext, branchId?: string) {
+    return this.repo.listStations(tenant.tenantId, this.isolatedBranch(tenant) ?? branchId ?? null);
+  }
+
+  async createStation(tenant: TenantContext, dto: CreateStationDto, actor: Actor) {
+    this.assertManager(actor);
+    await this.assertStageKeys(tenant, dto.stage_keys);
+    try {
+      return await this.repo.createStation(tenant.tenantId, dto);
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') throw new ConflictException('A station with this name already exists in the branch');
+      throw err;
+    }
+  }
+
+  async updateStation(tenant: TenantContext, id: string, dto: UpdateStationDto, actor: Actor) {
+    this.assertManager(actor);
+    if (dto.stage_keys) await this.assertStageKeys(tenant, dto.stage_keys);
+    if (!(await this.repo.findStation(tenant.tenantId, id))) throw new NotFoundException('Station not found');
+    return this.repo.updateStation(tenant.tenantId, id, dto);
+  }
+
+  async deleteStation(tenant: TenantContext, id: string, actor: Actor) {
+    this.assertManager(actor);
+    if (!(await this.repo.findStation(tenant.tenantId, id))) throw new NotFoundException('Station not found');
+    await this.repo.deleteStation(tenant.tenantId, id);
+    return { deleted: true };
+  }
+
+  private async assertStageKeys(tenant: TenantContext, keys: string[]) {
+    const stages = (await this.getSettings(tenant)).stages.map((s) => s.key);
+    const bad = keys.filter((k) => !stages.includes(k));
+    if (bad.length) throw new BadRequestException(`Unknown stage: ${bad.join(', ')}`);
+  }
+
+  /** The page of one work station: its orders, with the owner's full name. */
+  async stationBoard(tenant: TenantContext, stationId: string) {
+    const station = await this.repo.findStation(tenant.tenantId, stationId);
+    if (!station || !station.is_active) throw new NotFoundException('Station not found');
+    const settings = await this.getSettings(tenant);
+    if (!settings.work_screen_enabled) throw new BadRequestException('WASH_STATION_DISABLED: the work screen is not enabled');
+    const first = settings.stages.filter((s) => s.is_active).sort((a, b) => a.sort_order - b.sort_order)[0]?.key;
+    const jobs = await this.repo.listStationJobs(
+      tenant.tenantId, station.branch_id, station.stage_keys, !!first && station.stage_keys.includes(first),
+    );
+    return { station, jobs };
+  }
+
+  /** A worker claims the current stage from a station device. */
+  async claim(tenant: TenantContext, jobId: string, workerId: string, actor: Actor) {
+    const before = await this.repo.findOne(tenant.tenantId, jobId, this.isolatedBranch(tenant));
+    if (!before) throw new NotFoundException('Wash job not found');
+    try {
+      const job = await this.repo.claimStage(tenant.tenantId, jobId, workerId);
+      await this.auditLog(tenant, actor, 'wash_job.claim', job, before.status);
+      return job;
+    } catch (err) {
+      return mapDbError(err);
+    }
+  }
+
+  async finishStage(tenant: TenantContext, jobId: string, workerId: string | undefined, actor: Actor) {
+    const before = await this.repo.findOne(tenant.tenantId, jobId, this.isolatedBranch(tenant));
+    if (!before) throw new NotFoundException('Wash job not found');
+    let job: WashJob;
+    try {
+      job = await this.repo.finishStage(tenant.tenantId, jobId, workerId ?? actor.id, actor.role);
+    } catch (err) {
+      return mapDbError(err);
+    }
+    await this.auditLog(tenant, actor, 'wash_job.finish_stage', job, before.status);
+    if (job.status === 'ready') job = await this.notifyReady(tenant, job);
+    // the finishing worker is free again: the oldest waiting order goes to the first free worker
+    await this.autoPass(tenant, job.branch_id, actor.id);
+    return job;
+  }
+
+  async autoAssignBranch(tenant: TenantContext, branchId: string, actor: Actor) {
+    const branch = this.isolatedBranch(tenant) ?? branchId;
+    const assigned = await this.repo.autoAssign(tenant.tenantId, branch, actor.id);
+    return { assigned };
   }
 
   // G9: a failing/false channel never blocks the status change.

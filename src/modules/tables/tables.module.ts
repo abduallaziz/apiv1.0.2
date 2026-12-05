@@ -20,6 +20,7 @@ import { PosEngineModule } from '../../engines/pos-engine/pos-engine.module';
 import { PaymentEngineModule } from '../../engines/payment-engine/payment-engine.module';
 import { PermissionsModule } from '../../core/permissions/permissions.module';
 import { CoreAuthModule } from '../../core/auth/auth.module';
+import { BookingModule } from '../booking/booking.module';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { CoreAuthModule } from '../../core/auth/auth.module';
     PaymentEngineModule,
     PermissionsModule,
     CoreAuthModule,
+    BookingModule,
   ],
   controllers: [
     TablesController,
