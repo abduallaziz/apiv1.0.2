@@ -54,7 +54,7 @@ describe('ItemsService branch isolation', () => {
       Promise.resolve({ id: 'i1', ...p }),
     ),
     nextSkuSequence: jest.fn().mockResolvedValue(7),
-    categoryInScope: jest.fn(),
+    findCategoryScope: jest.fn(),
     sumStockForItems: jest.fn().mockResolvedValue(new Map()),
   };
   const cache = {
@@ -80,7 +80,11 @@ describe('ItemsService branch isolation', () => {
   });
 
   it('create stamps the branch, uses the per-branch SKU counter and barcode', async () => {
-    repo.categoryInScope.mockResolvedValue(true);
+    repo.findCategoryScope.mockResolvedValue({
+      id: 'c1',
+      branch_id: BRANCH_A,
+      is_active: true,
+    });
     await svc.create(
       't1',
       { name: 'x', type: 'product', operation_type: 'sell', price: 1 } as never,
@@ -108,7 +112,11 @@ describe('ItemsService branch isolation', () => {
   });
 
   it('rejects a category of another branch', async () => {
-    repo.categoryInScope.mockResolvedValue(false);
+    repo.findCategoryScope.mockResolvedValue({
+      id: 'cat-of-b',
+      branch_id: 'branch-b',
+      is_active: true,
+    });
     await expect(
       svc.create(
         't1',

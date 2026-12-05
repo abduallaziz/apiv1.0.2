@@ -268,21 +268,23 @@ export class ItemsRepository extends ScopedRepository {
     return data as number;
   }
 
-  /** True when the category exists in the tenant (and, under isolation, in the branch). */
-  async categoryInScope(
+  /** Category row scoped to the tenant (branch/active checks are the caller's). */
+  async findCategoryScope(
     categoryId: string,
     tenantId: string,
-    branchId?: string | null,
-  ): Promise<boolean> {
-    let q = this.supabase
+  ): Promise<{
+    id: string;
+    branch_id: string | null;
+    is_active: boolean | null;
+  } | null> {
+    const { data, error } = await this.supabase
       .from('categories')
-      .select('id')
+      .select('id, branch_id, is_active')
       .eq('id', categoryId)
-      .eq('tenant_id', tenantId);
-    if (branchId) q = q.eq('branch_id', branchId);
-    const { data, error } = await q.maybeSingle();
+      .eq('tenant_id', tenantId)
+      .maybeSingle();
     if (error) throw error;
-    return !!data;
+    return data ?? null;
   }
 
   async create(
