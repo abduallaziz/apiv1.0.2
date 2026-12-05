@@ -24,9 +24,10 @@ export class CategoriesRepository extends ScopedRepository {
 
   async findAll(tenantId: string, type?: string, branchId?: string | null) {
     let query = this.scoped('categories', tenantId, branchId)
-      .select('id, name, type, is_active, created_at')
+      .select('id, name, type, is_active, created_at, sort_order')
       .eq('is_active', true)
-      .order('name');
+      .order('sort_order')
+      .order('created_at');
 
     if (type) {
       query = query.eq('type', type);
@@ -39,7 +40,7 @@ export class CategoriesRepository extends ScopedRepository {
 
   async findById(id: string, tenantId: string, branchId?: string | null) {
     const { data, error } = await this.scoped('categories', tenantId, branchId)
-      .select('id, name, type, is_active, created_at')
+      .select('id, name, type, is_active, created_at, sort_order')
       .eq('id', id)
       .maybeSingle();
     if (error) throw error;
@@ -78,10 +79,16 @@ export class CategoriesRepository extends ScopedRepository {
     payload: Record<string, unknown>,
     branchId?: string | null,
   ) {
+    const { data: last } = await this.scoped('categories', tenantId, branchId)
+      .select('sort_order')
+      .order('sort_order', { ascending: false })
+      .limit(1);
+    const nextOrder = ((last?.[0]?.sort_order as number | undefined) ?? 0) + 1;
     const { data, error } = await this.supabase
       .from('categories')
       .insert({
         ...payload,
+        sort_order: nextOrder,
         tenant_id: tenantId,
         ...branchStamp(branchId),
         is_active: true,
@@ -119,6 +126,29 @@ export class CategoriesRepository extends ScopedRepository {
     const { error } = await this.supabase
       .from('categories')
       .update({ is_active: false })
+      .eq('id', id)
+      .eq('tenant_id', tenantId);
+    if (error) throw error;
+  }
+
+  /** Ids of active categories in scope that match the given ids. */
+  async findActiveIdsIn(
+    tenantId: string,
+    ids: string[],
+    branchId?: string | null,
+  ): Promise<string[]> {
+    const { data, error } = await this.scoped('categories', tenantId, branchId)
+      .select('id')
+      .eq('is_active', true)
+      .in('id', ids);
+    if (error) throw error;
+    return (data ?? []).map((r: { id: string }) => r.id);
+  }
+
+  async setSortOrder(tenantId: string, id: string, sortOrder: number) {
+    const { error } = await this.supabase
+      .from('categories')
+      .update({ sort_order: sortOrder })
       .eq('id', id)
       .eq('tenant_id', tenantId);
     if (error) throw error;

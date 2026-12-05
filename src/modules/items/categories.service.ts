@@ -6,6 +6,7 @@ import {
 import { CategoriesRepository } from './repositories/categories.repository';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
+import { ReorderCategoriesDto } from './dto/reorder-categories.dto';
 import { RedisCacheService } from '../../core/cache/redis-cache.service';
 import { itemsListCachePrefix } from './items.service';
 
@@ -44,6 +45,26 @@ export class CategoriesService {
 
   async findAll(tenantId: string, type?: string, branchId?: string | null) {
     return this.categoriesRepo.findAll(tenantId, type, branchId);
+  }
+
+  async reorder(
+    tenantId: string,
+    dto: ReorderCategoriesDto,
+    branchId?: string | null,
+  ) {
+    const valid = await this.categoriesRepo.findActiveIdsIn(
+      tenantId,
+      dto.ids,
+      branchId,
+    );
+    if (valid.length !== dto.ids.length) {
+      throw new NotFoundException('Category not found');
+    }
+    for (let i = 0; i < dto.ids.length; i++) {
+      await this.categoriesRepo.setSortOrder(tenantId, dto.ids[i], i + 1);
+    }
+    await this.invalidateItemsList(tenantId);
+    return { ok: true };
   }
 
   async findById(id: string, tenantId: string, branchId?: string | null) {

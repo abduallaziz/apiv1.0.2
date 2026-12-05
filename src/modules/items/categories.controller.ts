@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Delete,
   Body,
   Param,
@@ -14,6 +15,7 @@ import {
 import { CategoriesService } from './categories.service';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
+import { ReorderCategoriesDto } from './dto/reorder-categories.dto';
 import { JwtAuthGuard } from '../../core/auth/jwt-auth.guard';
 import { TenantGuard } from '../../core/tenant/tenant.guard';
 import { PermissionGuard } from '../../core/permissions/permission.guard';
@@ -33,6 +35,19 @@ export class CategoriesController {
     return this.categoriesService.findAll(
       tenant.tenantId,
       type,
+      isolatedBranchId(tenant),
+    );
+  }
+
+  @Put('reorder')
+  @RequirePermission('items.manage')
+  reorder(
+    @Body() dto: ReorderCategoriesDto,
+    @GetTenant() tenant: TenantContext,
+  ) {
+    return this.categoriesService.reorder(
+      tenant.tenantId,
+      dto,
       isolatedBranchId(tenant),
     );
   }

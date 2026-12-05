@@ -17,6 +17,8 @@ function setup(existing?: Record<string, unknown> | null) {
       .mockImplementation((id, _t, payload) => ({ id, ...payload })),
     hasLinkedItems: jest.fn().mockResolvedValue(false),
     softDelete: jest.fn().mockResolvedValue(undefined),
+    findActiveIdsIn: jest.fn().mockImplementation((_t, ids) => ids),
+    setSortOrder: jest.fn().mockResolvedValue(undefined),
   };
   const cache = { delByPrefix: jest.fn().mockResolvedValue(undefined) };
   const service = new CategoriesService(repo as never, cache as never);
@@ -27,6 +29,28 @@ const active = { id: 'c1', name: 'Washing', type: null, is_active: true };
 const inactive = { ...active, is_active: false };
 
 describe('CategoriesService', () => {
+  describe('reorder', () => {
+    it('writes 1..n in the given order and drops the items-list cache', async () => {
+      const { service, repo, cache } = setup();
+      await service.reorder(TENANT, { ids: ['b', 'a', 'c'] }, null);
+      expect(repo.setSortOrder.mock.calls).toEqual([
+        [TENANT, 'b', 1],
+        [TENANT, 'a', 2],
+        [TENANT, 'c', 3],
+      ]);
+      expect(cache.delByPrefix).toHaveBeenCalledWith(PREFIX);
+    });
+
+    it('rejects ids that are not active categories in scope, writing nothing', async () => {
+      const { service, repo } = setup();
+      repo.findActiveIdsIn.mockResolvedValue(['a']);
+      await expect(
+        service.reorder(TENANT, { ids: ['a', 'zzz'] }, null),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(repo.setSortOrder).not.toHaveBeenCalled();
+    });
+  });
+
   describe('create', () => {
     it('stores a category without a type and drops the items-list cache', async () => {
       const { service, repo, cache } = setup();
