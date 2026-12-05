@@ -13,6 +13,7 @@ import { ItemType } from './create-item.dto';
 
 /** Whitelisted sort columns. Raw input must never reach .order(). */
 export const ITEM_SORT_COLUMNS = [
+  'sort_order',
   'name',
   'price',
   'created_at',
@@ -57,7 +58,7 @@ export class QueryItemsDto {
 
   @IsOptional()
   @IsIn(ITEM_SORT_COLUMNS)
-  sort?: ItemSortColumn = 'name';
+  sort?: ItemSortColumn = 'sort_order';
 
   @IsOptional()
   @IsIn(['asc', 'desc'])

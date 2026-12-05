@@ -55,7 +55,7 @@ export class ItemsRepository extends ScopedRepository {
     let q = this.supabase
       .from('items')
       .select(
-        `id, name, type, operation_type, price, is_open_price, has_inventory, has_variants, is_active, created_at, sku, image_url,
+        `id, name, type, operation_type, price, is_open_price, has_inventory, has_variants, is_active, created_at, sku, image_url, sort_order,
          categories(id, name, type),
          item_variants(id, is_active)`,
         { count: 'exact' },
@@ -95,7 +95,7 @@ export class ItemsRepository extends ScopedRepository {
     // Whitelist enforced at the DTO layer (@IsIn(ITEM_SORT_COLUMNS)) — this
     // check is a second, defense-in-depth gate so a raw column string can
     // never reach .order() even if the DTO validation were ever bypassed.
-    const sort = ITEM_SORT_COLUMNS.includes(query.sort) ? query.sort : 'name';
+    const sort = ITEM_SORT_COLUMNS.includes(query.sort) ? query.sort : 'sort_order';
     const ascending = query.dir !== 'desc';
 
     // `sort` alone is not a unique key (e.g. multiple items can share the
@@ -292,10 +292,22 @@ export class ItemsRepository extends ScopedRepository {
     payload: Record<string, unknown>,
     branchId?: string | null,
   ) {
+    let last = this.supabase
+      .from('items')
+      .select('sort_order')
+      .eq('tenant_id', tenantId)
+      .is('deleted_at', null);
+    last = withBranch(last, branchId);
+    const { data: lastRows } = await last
+      .order('sort_order', { ascending: false })
+      .limit(1);
+    const nextOrder =
+      ((lastRows?.[0]?.sort_order as number | undefined) ?? 0) + 1;
     const { data, error } = await this.supabase
       .from('items')
       .insert({
         ...payload,
+        sort_order: nextOrder,
         tenant_id: tenantId,
         ...branchStamp(branchId),
         is_active: true,
@@ -304,6 +316,33 @@ export class ItemsRepository extends ScopedRepository {
       .single();
     if (error) throw error;
     return data;
+  }
+
+  /** [id, sort_order] of active items in scope that match the given ids. */
+  async findSortSlots(
+    tenantId: string,
+    ids: string[],
+    branchId?: string | null,
+  ): Promise<{ id: string; sort_order: number }[]> {
+    let q = this.supabase
+      .from('items')
+      .select('id, sort_order')
+      .eq('tenant_id', tenantId)
+      .is('deleted_at', null)
+      .in('id', ids);
+    q = withBranch(q, branchId);
+    const { data, error } = await q;
+    if (error) throw error;
+    return (data ?? []) as { id: string; sort_order: number }[];
+  }
+
+  async setSortOrder(tenantId: string, id: string, sortOrder: number) {
+    const { error } = await this.supabase
+      .from('items')
+      .update({ sort_order: sortOrder })
+      .eq('id', id)
+      .eq('tenant_id', tenantId);
+    if (error) throw error;
   }
 
   async update(id: string, tenantId: string, payload: Record<string, unknown>) {
