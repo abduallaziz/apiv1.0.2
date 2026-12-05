@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ItemsController } from './items.controller';
 import { ItemsService } from './items.service';
+import { ItemImagesController } from './item-images.controller';
+import { ItemImagesService } from './item-images.service';
 import { ItemsRepository } from './repositories/items.repository';
 import { CategoriesController } from './categories.controller';
 import { CategoriesService } from './categories.service';
@@ -33,6 +35,7 @@ import { SupabaseClient } from '@supabase/supabase-js';
 @Module({
   imports: [SupabaseModule, PermissionsModule],
   controllers: [
+    ItemImagesController,
     ItemsController,
     CategoriesController,
     UnitsController,
@@ -43,6 +46,7 @@ import { SupabaseClient } from '@supabase/supabase-js';
     ItemPackagingLevelsController,
   ],
   providers: [
+    ItemImagesService,
     ItemsService,
     CategoriesService,
     UnitsService,
