@@ -1,6 +1,7 @@
 import { Injectable, Inject } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { SUPABASE_CLIENT } from '../../shared/supabase/supabase.module';
+import { enforceHybridPermissions } from './permission-enforcement.flag';
 import { RedisCacheService } from '../cache/redis-cache.service';
 
 // S5 Stage B — tenant-aware permission resolution.
@@ -159,6 +160,29 @@ export class PermissionsService {
     }
     const granted = await this.getGrantedSetForUser(userId, roles, tenantId);
     return Array.from(granted);
+  }
+
+  // What /auth/me must show: exactly the set the guard enforces right now.
+  //  - ENFORCE_HYBRID_PERMISSIONS=true: the hybrid set (getEffectiveKeysForUser).
+  //  - otherwise (default): the legacy set the guard actually uses - the primary
+  //    role's grants with that role's tenant overrides, nothing else. Custom
+  //    roles and per-user overrides are NOT enforced in legacy, so they are not
+  //    shown either; the app never offers an action the API would refuse.
+  // DENY stays absolute in both: tenant-override denials in legacy, tenant and
+  // per-user denials in hybrid. Owner is all keys in both; an owner list that
+  // comes back empty is a failed read and throws (caller falls back).
+  async getEnforcedKeysForUser(
+    userId: string,
+    tenantId: string | null | undefined,
+    primaryRole: string,
+  ): Promise<string[]> {
+    if (enforceHybridPermissions()) {
+      return this.getEffectiveKeysForUser(userId, tenantId, primaryRole);
+    }
+    const keys = await this.getRolePermissions(primaryRole, tenantId);
+    if (primaryRole === 'owner' && keys.length === 0)
+      throw new Error('owner permission keys unavailable');
+    return keys;
   }
 
   // Phase B of the Hybrid RBAC+ABAC model — merges per-user

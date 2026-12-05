@@ -652,3 +652,113 @@ describe('PermissionsService — Legacy/Hybrid parity (role set rule)', () => {
     ).resolves.toBe(true);
   });
 });
+
+describe('PermissionsService.getEnforcedKeysForUser (/auth/me = what the guard enforces)', () => {
+  const TENANT = 'tenant-a';
+  const CASHIER_ID = 'role-cashier-id';
+  const ACCT_ID = 'role-acct-id';
+  const original = process.env.ENFORCE_HYBRID_PERMISSIONS;
+  afterEach(() => {
+    if (original === undefined) delete process.env.ENFORCE_HYBRID_PERMISSIONS;
+    else process.env.ENFORCE_HYBRID_PERMISSIONS = original;
+  });
+
+  function svc(
+    f: {
+      userRoles?: Record<string, string[]>;
+      userOverrides?: Record<
+        string,
+        { permission_key: string; action: 'GRANT' | 'DENY' }[]
+      >;
+      allKeys?: string[];
+    } = {},
+  ) {
+    const supabase = buildFakeSupabase({
+      globalGrants: { cashier: ['pos.sell', 'orders.view'], none: [] },
+      systemRoleIds: { cashier: CASHIER_ID, acct: ACCT_ID },
+      overrides: {
+        [`${TENANT}:${CASHIER_ID}`]: [
+          { permission_key: 'orders.view', is_granted: false },
+        ],
+        [`${TENANT}:${ACCT_ID}`]: [
+          { permission_key: 'expenses.view', is_granted: true },
+        ],
+      },
+      allPermissionKeys: f.allKeys ?? [
+        'pos.sell',
+        'orders.view',
+        'expenses.view',
+      ],
+      userRoles: f.userRoles,
+      userOverrides: f.userOverrides,
+    });
+    return new PermissionsService(supabase as any, buildNoopCache());
+  }
+
+  describe('hybrid disabled (default): legacy set only', () => {
+    beforeEach(() => delete process.env.ENFORCE_HYBRID_PERMISSIONS);
+
+    it('custom role on a none user is NOT shown (legacy would refuse it)', async () => {
+      const keys = await svc({
+        userRoles: { u1: ['acct'] },
+      }).getEnforcedKeysForUser('u1', TENANT, 'none');
+      expect(keys).toEqual([]);
+    });
+
+    it('per-user GRANT is not shown (not enforced in legacy)', async () => {
+      const keys = await svc({
+        userOverrides: {
+          u1: [{ permission_key: 'reports.view', action: 'GRANT' }],
+        },
+      }).getEnforcedKeysForUser('u1', TENANT, 'cashier');
+      expect(keys).not.toContain('reports.view');
+    });
+
+    it('tenant-override DENY on the primary role is applied', async () => {
+      const keys = await svc().getEnforcedKeysForUser('u1', TENANT, 'cashier');
+      expect(keys).toEqual(['pos.sell']);
+    });
+
+    it('every listed key is actually granted by hasPermission (legacy)', async () => {
+      const s = svc({ userRoles: { u1: ['acct'] } });
+      const keys = await s.getEnforcedKeysForUser('u1', TENANT, 'cashier');
+      for (const k of keys)
+        await expect(s.hasPermission('cashier', k, TENANT)).resolves.toBe(true);
+    });
+
+    it('owner: all keys; empty read throws', async () => {
+      await expect(
+        svc().getEnforcedKeysForUser('u1', TENANT, 'owner'),
+      ).resolves.toHaveLength(3);
+      await expect(
+        svc({ allKeys: [] }).getEnforcedKeysForUser('u1', TENANT, 'owner'),
+      ).rejects.toThrow('owner permission keys unavailable');
+    });
+  });
+
+  describe('hybrid enabled: effective set', () => {
+    beforeEach(() => {
+      process.env.ENFORCE_HYBRID_PERMISSIONS = 'true';
+    });
+
+    it('custom role on a none user is shown', async () => {
+      const keys = await svc({
+        userRoles: { u1: ['acct'] },
+      }).getEnforcedKeysForUser('u1', TENANT, 'none');
+      expect(keys).toEqual(['expenses.view']);
+    });
+
+    it('per-user DENY wins over another role and over the base role', async () => {
+      const keys = await svc({
+        userRoles: { u1: ['cashier', 'acct'] },
+        userOverrides: {
+          u1: [
+            { permission_key: 'pos.sell', action: 'DENY' },
+            { permission_key: 'expenses.view', action: 'DENY' },
+          ],
+        },
+      }).getEnforcedKeysForUser('u1', TENANT, 'cashier');
+      expect(keys).toEqual([]);
+    });
+  });
+});

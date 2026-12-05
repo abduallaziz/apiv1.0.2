@@ -2,6 +2,7 @@ import { ForbiddenException, Logger } from '@nestjs/common';
 import { PermissionsService } from './permissions.service';
 import { JwtPayload } from '../../shared/types/jwt-payload.type';
 import { isQaTenant } from '../security/qa-tenant';
+import { enforceHybridPermissions } from './permission-enforcement.flag';
 
 // Single source of truth for "is this authenticated user allowed
 // requiredPermission" — extracted verbatim from PermissionGuard.canActivate
@@ -13,9 +14,6 @@ import { isQaTenant } from '../security/qa-tenant';
 // bypass rules, the owner force-true rule (still inside PermissionsService.
 // hasPermission itself, untouched), or the shadow-mode hybrid-permission
 // comparison — all of that stays exactly as it already was.
-function enforceHybridPermissions(): boolean {
-  return process.env.ENFORCE_HYBRID_PERMISSIONS === 'true';
-}
 
 async function safeHasPermissionForUser(
   permissionsService: PermissionsService,

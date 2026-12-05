@@ -923,8 +923,9 @@ export class AuthService {
     };
   }
 
-  // The effective set (primary role + held roles + tenant overrides + per-user
-  // overrides, DENY applied) is the single source of truth. It is NOT unioned
+  // The set the guard enforces right now (getEnforcedKeysForUser: legacy primary
+  // role by default, hybrid when ENFORCE_HYBRID_PERMISSIONS=true, DENY applied)
+  // is the single source of truth. It is NOT unioned
   // with the base-role keys: that would re-add a key removed by a DENY. Only if
   // the lookup fails does /auth/me answer with the plain base-role keys rather
   // than failing the whole call.
@@ -933,7 +934,7 @@ export class AuthService {
     base: string[],
   ): Promise<string[]> {
     try {
-      return await this.permissionsService.getEffectiveKeysForUser(
+      return await this.permissionsService.getEnforcedKeysForUser(
         user.id,
         user.tenant_id,
         user.role,
