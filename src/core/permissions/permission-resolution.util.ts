@@ -23,12 +23,14 @@ async function safeHasPermissionForUser(
   userId: string,
   permissionKey: string,
   tenantId?: string | null,
+  primaryRole?: string | null,
 ): Promise<boolean | null> {
   try {
     return await permissionsService.hasPermissionForUser(
       userId,
       permissionKey,
       tenantId,
+      primaryRole,
     );
   } catch (err) {
     logger.error(
@@ -71,6 +73,7 @@ export async function resolveUserPermission(
       user.sub,
       requiredPermission,
       user.tenant_id,
+      user.role,
     ),
   ]);
 

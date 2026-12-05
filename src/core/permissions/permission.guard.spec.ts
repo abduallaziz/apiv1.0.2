@@ -69,6 +69,7 @@ describe('PermissionGuard — Phase C shadow mode', () => {
       'owner-1',
       'expenses.view',
       TENANT_A,
+      'owner',
     );
     expect(loggerWarnSpy).not.toHaveBeenCalled();
   });
