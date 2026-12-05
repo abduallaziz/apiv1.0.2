@@ -150,27 +150,35 @@ export class ItemsService {
     }
   }
 
-  // Under isolation an item may only reference a category of its own branch.
-  private async assertCategoryInScope(
-    categoryId: string | null | undefined,
+  // A referenced category must belong to the tenant and, under isolation, to the
+  // branch. `requireActive` is only about is_active: it never relaxes tenant or
+  // branch checks. One message for every failure so ids cannot be probed.
+  private async assertCategoryUsable(
+    categoryId: string,
     tenantId: string,
-    branchId?: string | null,
+    branchId: string | null | undefined,
+    requireActive: boolean,
   ) {
-    if (!categoryId || !branchId) return;
+    const cat = await this.itemsRepo.findCategoryScope(categoryId, tenantId);
     if (
-      !(await this.itemsRepo.categoryInScope(categoryId, tenantId, branchId))
+      !cat ||
+      (branchId && cat.branch_id !== branchId) ||
+      (requireActive && cat.is_active === false)
     ) {
-      throw new BadRequestException('Category not found in this branch');
+      throw new BadRequestException('Category not found');
     }
   }
 
   async create(tenantId: string, dto: CreateItemDto, branchId?: string | null) {
     this.assertStandardCostPresent(dto.costing_method, dto.standard_cost);
-    await this.assertCategoryInScope(
-      (dto as { category_id?: string }).category_id,
-      tenantId,
-      branchId,
-    );
+    if (dto.category_id) {
+      await this.assertCategoryUsable(
+        dto.category_id,
+        tenantId,
+        branchId,
+        true,
+      );
+    }
     const { sku: manualSku, ...rest } = dto;
 
     if (manualSku) {
@@ -252,11 +260,26 @@ export class ItemsService {
     branchId?: string | null,
   ) {
     const existing: any = await this.findById(id, tenantId, branchId);
-    await this.assertCategoryInScope(
-      (dto as { category_id?: string }).category_id,
-      tenantId,
-      branchId,
-    );
+    const incoming = dto.category_id;
+    if (incoming !== undefined && incoming !== null) {
+      // New or unchanged value: always checked for tenant/branch; is_active only
+      // when the category actually changes.
+      await this.assertCategoryUsable(
+        incoming,
+        tenantId,
+        branchId,
+        incoming !== existing.category_id,
+      );
+    } else if (incoming === undefined && existing.category_id) {
+      // Field omitted: the item keeps its current category, which must still be
+      // in scope (an inactive current category is tolerated).
+      await this.assertCategoryUsable(
+        existing.category_id,
+        tenantId,
+        branchId,
+        false,
+      );
+    }
     const effectiveCostingMethod =
       dto.costing_method ?? existing.costing_method;
     const effectiveStandardCost =
