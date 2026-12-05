@@ -261,6 +261,8 @@ export class ItemsService {
   ) {
     const existing: any = await this.findById(id, tenantId, branchId);
     const incoming = dto.category_id;
+    const currentCategoryId =
+      (existing as { category_id?: string | null }).category_id ?? null;
     if (incoming !== undefined && incoming !== null) {
       // New or unchanged value: always checked for tenant/branch; is_active only
       // when the category actually changes.
@@ -268,13 +270,13 @@ export class ItemsService {
         incoming,
         tenantId,
         branchId,
-        incoming !== existing.category_id,
+        incoming !== currentCategoryId,
       );
-    } else if (incoming === undefined && existing.category_id) {
+    } else if (incoming === undefined && currentCategoryId) {
       // Field omitted: the item keeps its current category, which must still be
       // in scope (an inactive current category is tolerated).
       await this.assertCategoryUsable(
-        existing.category_id,
+        currentCategoryId,
         tenantId,
         branchId,
         false,
