@@ -282,6 +282,15 @@ export class ItemsService {
         false,
       );
     }
+    await this.assertInventoryVariantTransition(
+      id,
+      tenantId,
+      existing as {
+        has_inventory?: boolean | null;
+        has_variants?: boolean | null;
+      },
+      dto,
+    );
     const effectiveCostingMethod =
       dto.costing_method ?? existing.costing_method;
     const effectiveStandardCost =
@@ -303,6 +312,47 @@ export class ItemsService {
       .catch(skuConflict);
     await this.invalidateList(tenantId);
     return item;
+  }
+
+  // API-F2: block flag transitions that would hide or orphan stock. Compared
+  // against the item's CURRENT values, so re-sending a value or editing other
+  // fields never trips it, and enabling a flag to repair a bad state is only
+  // blocked where it would itself create one (variants on parent-level stock).
+  // The checks are existence queries (any row <> 0), never net sums. A failing
+  // lookup throws, so no write happens. Nothing is zeroed or deleted here.
+  private async assertInventoryVariantTransition(
+    id: string,
+    tenantId: string,
+    existing: { has_inventory?: boolean | null; has_variants?: boolean | null },
+    dto: UpdateItemDto,
+  ) {
+    const wasVariants = existing.has_variants === true;
+    const wasInventory = existing.has_inventory !== false;
+
+    if (dto.has_variants === false && wasVariants) {
+      const blocked =
+        (await this.itemsRepo.hasActiveVariants(id, tenantId)) ||
+        (await this.itemsRepo.hasNonZeroStock(tenantId, id, 'variant'));
+      if (blocked) {
+        throw new ConflictException(
+          'Cannot disable variants while the item has active variants or variant stock — remove the variants and adjust their stock to zero first',
+        );
+      }
+    }
+    if (dto.has_variants === true && !wasVariants) {
+      if (await this.itemsRepo.hasNonZeroStock(tenantId, id, 'parent')) {
+        throw new ConflictException(
+          'Cannot enable variants while the item has parent-level stock — adjust it to zero first',
+        );
+      }
+    }
+    if (dto.has_inventory === false && wasInventory) {
+      if (await this.itemsRepo.hasNonZeroStock(tenantId, id, 'any')) {
+        throw new ConflictException(
+          'Cannot disable inventory tracking while stock is on hand — adjust the stock to zero first',
+        );
+      }
+    }
   }
 
   async remove(id: string, tenantId: string, branchId?: string | null) {

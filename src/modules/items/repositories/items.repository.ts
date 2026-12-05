@@ -268,6 +268,43 @@ export class ItemsRepository extends ScopedRepository {
     return data as number;
   }
 
+  /**
+   * True when ANY stock_levels row of the item has quantity_on_hand <> 0.
+   * Deliberately an existence check, not a net sum: +5 and -5 in two rows are
+   * two balances, they must not cancel out. Rows of soft-deleted variants
+   * count (stock_levels is independent of item_variants.is_active).
+   */
+  async hasNonZeroStock(
+    tenantId: string,
+    itemId: string,
+    level: 'any' | 'parent' | 'variant',
+  ): Promise<boolean> {
+    let q = this.supabase
+      .from('stock_levels')
+      .select('item_id')
+      .eq('tenant_id', tenantId)
+      .eq('item_id', itemId)
+      .neq('quantity_on_hand', 0);
+    if (level === 'parent') q = q.is('variant_id', null);
+    if (level === 'variant') q = q.not('variant_id', 'is', null);
+    const { data, error } = await q.limit(1);
+    if (error) throw error;
+    return (data ?? []).length > 0;
+  }
+
+  /** True when the item has at least one active variant. */
+  async hasActiveVariants(itemId: string, tenantId: string): Promise<boolean> {
+    const { data, error } = await this.supabase
+      .from('item_variants')
+      .select('id')
+      .eq('item_id', itemId)
+      .eq('tenant_id', tenantId)
+      .eq('is_active', true)
+      .limit(1);
+    if (error) throw error;
+    return (data ?? []).length > 0;
+  }
+
   /** Category row scoped to the tenant (branch/active checks are the caller's). */
   async findCategoryScope(
     categoryId: string,
