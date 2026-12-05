@@ -122,7 +122,14 @@ export class PermissionsService {
   ): Promise<string[]> {
     const held = await this.fetchUserRoleNames(userId);
     const roles = Array.from(new Set([primaryRole, ...held]));
-    if (roles.includes('owner')) return this.resolveGrantedKeys('owner', tenantId);
+    if (roles.includes('owner')) {
+      const all = await this.resolveGrantedKeys('owner', tenantId);
+      // fetchAllTenantPermissionKeys swallows read errors into []; an owner
+      // with no keys is a failed read, not a real state. Throw so /auth/me
+      // falls back to the owner's role_permissions keys instead of showing none.
+      if (all.length === 0) throw new Error('owner permission keys unavailable');
+      return all;
+    }
     const granted = await this.getGrantedSetForUser(userId, roles, tenantId);
     return Array.from(granted);
   }

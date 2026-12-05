@@ -127,6 +127,15 @@ describe('AuthService.me — custom role permissions', () => {
     expect((await service.me('user-1')).permissions).toEqual(['pos.sell']);
   });
 
+  it('owner: failed effective lookup falls back to the owner base keys', async () => {
+    const { service } = build({
+      user: { ...USER, role: 'owner' },
+      baseGrants: ['a', 'b'],
+      effective: new Error('owner permission keys unavailable'),
+    });
+    expect((await service.me('user-1')).permissions.sort()).toEqual(['a', 'b']);
+  });
+
   it('unknown user is still rejected', async () => {
     const { service } = build({ user: null });
     await expect(service.me('nope')).rejects.toBeInstanceOf(

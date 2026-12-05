@@ -496,4 +496,16 @@ describe('PermissionsService.getEffectiveKeysForUser (GET /auth/me)', () => {
     }).getEffectiveKeysForUser(USER, TENANT, 'owner');
     expect(keys.sort()).toEqual(['expenses.view', 'orders.view', 'pos.sell']);
   });
+  it('owner: an empty/failed permission-key read throws instead of returning []', async () => {
+    const supabase = buildFakeSupabase({
+      globalGrants: {},
+      systemRoleIds: {},
+      overrides: {},
+      allPermissionKeys: [],
+    });
+    const empty = new PermissionsService(supabase as any, buildNoopCache());
+    await expect(
+      empty.getEffectiveKeysForUser(USER, TENANT, 'owner'),
+    ).rejects.toThrow('owner permission keys unavailable');
+  });
 });
