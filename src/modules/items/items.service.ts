@@ -15,6 +15,7 @@ import { UpdateVariantDto } from './dto/update-variant.dto';
 import { ItemBarcodesService } from './item-barcodes.service';
 import { formatProductSku, formatVariantSku } from './utils/sku.util';
 import { QueryItemsDto } from './dto/query-items.dto';
+import { ReorderItemsDto } from './dto/reorder-items.dto';
 import { isUniqueViolation } from '../../shared/supabase/postgrest-error.util';
 
 const MAX_SKU_GENERATE_ATTEMPTS = 5;
@@ -309,6 +310,35 @@ export class ItemsService {
     await this.findById(id, tenantId, branchId);
     await this.itemsRepo.softDelete(id, tenantId);
     await this.invalidateList(tenantId);
+  }
+
+  /**
+   * Re-lays the given items out in the requested order, reusing the sort slots
+   * they already occupy (so their position relative to other items is kept).
+   * All-or-nothing validation: every id must be an active item in scope.
+   */
+  async reorder(
+    tenantId: string,
+    dto: ReorderItemsDto,
+    branchId?: string | null,
+  ) {
+    const rows = await this.itemsRepo.findSortSlots(
+      tenantId,
+      dto.ids,
+      branchId,
+    );
+    if (rows.length !== dto.ids.length) {
+      throw new NotFoundException('Item not found');
+    }
+    const slots = rows.map((r) => r.sort_order).sort((a, b) => a - b);
+    for (let i = 1; i < slots.length; i++) {
+      if (slots[i] <= slots[i - 1]) slots[i] = slots[i - 1] + 1;
+    }
+    for (let i = 0; i < dto.ids.length; i++) {
+      await this.itemsRepo.setSortOrder(tenantId, dto.ids[i], slots[i]);
+    }
+    await this.invalidateList(tenantId);
+    return { ok: true };
   }
 
   private async invalidateList(tenantId: string): Promise<void> {

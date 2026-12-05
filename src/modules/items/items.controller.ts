@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Delete,
   Body,
   Param,
@@ -13,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { ItemsService } from './items.service';
 import { CreateItemDto } from './dto/create-item.dto';
+import { ReorderItemsDto } from './dto/reorder-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
 import { CreateVariantDto } from './dto/create-variant.dto';
 import { UpdateVariantDto } from './dto/update-variant.dto';
@@ -36,6 +38,16 @@ export class ItemsController {
     return this.itemsService.findAll(
       tenant.tenantId,
       query,
+      isolatedBranchId(tenant),
+    );
+  }
+
+  @Put('reorder')
+  @RequirePermission('items.manage')
+  reorder(@Body() dto: ReorderItemsDto, @GetTenant() tenant: TenantContext) {
+    return this.itemsService.reorder(
+      tenant.tenantId,
+      dto,
       isolatedBranchId(tenant),
     );
   }
