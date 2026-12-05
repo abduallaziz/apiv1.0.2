@@ -17,6 +17,7 @@ import { AccountingBootstrapService } from './accounting-bootstrap.service';
 import { ensureBranchWarehouse } from '../branches/branch-warehouse.util';
 import { AuditService } from '../../core/audit/audit.service';
 import { BranchValidatorService } from '../../core/security/branch-validator.service';
+import { PermissionsService } from '../../core/permissions/permissions.service';
 import { LoginDto } from './dto/login.dto';
 import { RefreshDto } from './dto/refresh.dto';
 import { RevokeSessionDto } from './dto/revoke-session.dto';
@@ -177,6 +178,7 @@ export class AuthService {
     private readonly config: ConfigService,
     private readonly auditService: AuditService,
     private readonly branchValidator: BranchValidatorService,
+    private readonly permissionsService: PermissionsService,
   ) {
     this.realtimeAnonClient = createClient(
       this.config.getOrThrow<string>('SUPABASE_URL'),
@@ -894,12 +896,16 @@ export class AuthService {
       throw new UnauthorizedException('User not found');
     }
 
-    const [permissions, features, { business_type, activity }] =
+    const [basePermissions, features, { business_type, activity }] =
       await Promise.all([
         this.getUserPermissions(user.role),
         this.getTenantFeatures(user.tenant_id),
         this.getTenantBusinessType(user.tenant_id),
       ]);
+    const permissions = await this.withHeldRolePermissions(
+      user,
+      basePermissions,
+    );
 
     return {
       id: user.id,
@@ -915,6 +921,27 @@ export class AuthService {
       permissions,
       features,
     };
+  }
+
+  // Additive: base-role keys stay exactly as before; keys granted through
+  // custom roles (user_roles / tenant_role_permissions) are unioned on top, so
+  // a user whose base role is 'none' gets the custom role's permissions.
+  // Best-effort: if the extra lookup fails, /auth/me still answers with the
+  // base permissions rather than failing the whole call.
+  private async withHeldRolePermissions(
+    user: { id: string; role: string; tenant_id: string | null },
+    base: string[],
+  ): Promise<string[]> {
+    try {
+      const effective = await this.permissionsService.getEffectiveKeysForUser(
+        user.id,
+        user.tenant_id,
+        user.role,
+      );
+      return Array.from(new Set([...base, ...effective]));
+    } catch {
+      return base;
+    }
   }
 
   async revokeSession(
