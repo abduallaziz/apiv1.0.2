@@ -28,6 +28,9 @@ function skuConflict(error: unknown): never {
 }
 
 const ITEMS_LIST_TTL = 300; // 5 minutes
+/** Redis prefix of every cached items list of a tenant (all branches). */
+export const itemsListCachePrefix = (tenantId: string) =>
+  `items:list:tenant:${tenantId}:`;
 // Branch is part of the key (isolated tenants list one branch's catalog); 'all' = legacy tenant-wide.
 // The tenant prefix is unchanged so invalidateList() still clears every branch's entries.
 const itemsListCacheKey = (
@@ -284,7 +287,7 @@ export class ItemsService {
   }
 
   private async invalidateList(tenantId: string): Promise<void> {
-    await this.cache.delByPrefix(`items:list:tenant:${tenantId}:`);
+    await this.cache.delByPrefix(itemsListCachePrefix(tenantId));
   }
 
   // Variants

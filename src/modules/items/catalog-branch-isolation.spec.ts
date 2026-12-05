@@ -139,8 +139,10 @@ describe('CategoriesService branch isolation', () => {
     const repo = {
       create: jest.fn().mockResolvedValue({}),
       findById: jest.fn().mockResolvedValue(null),
+      findActiveByName: jest.fn().mockResolvedValue(null),
     };
-    const svc = new CategoriesService(repo as never);
+    const cache = { delByPrefix: jest.fn().mockResolvedValue(undefined) };
+    const svc = new CategoriesService(repo as never, cache as never);
     await svc.create('t1', { name: 'c' } as never, BRANCH_A);
     expect(repo.create).toHaveBeenCalledWith('t1', { name: 'c' }, BRANCH_A);
     await expect(svc.findById('c1', 't1', BRANCH_B)).rejects.toBeInstanceOf(
