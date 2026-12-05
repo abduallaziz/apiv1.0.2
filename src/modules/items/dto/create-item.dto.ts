@@ -66,6 +66,11 @@ export class CreateItemDto {
   @IsOptional()
   category_id?: string;
 
+  // Open price: no fixed price; the cashier enters it at sale time (> 0).
+  @IsBoolean()
+  @IsOptional()
+  is_open_price?: boolean;
+
   @IsBoolean()
   @IsOptional()
   has_inventory?: boolean;

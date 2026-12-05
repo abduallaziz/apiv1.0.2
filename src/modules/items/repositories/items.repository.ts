@@ -55,7 +55,7 @@ export class ItemsRepository extends ScopedRepository {
     let q = this.supabase
       .from('items')
       .select(
-        `id, name, type, operation_type, price, has_inventory, has_variants, is_active, created_at, sku, image_url,
+        `id, name, type, operation_type, price, is_open_price, has_inventory, has_variants, is_active, created_at, sku, image_url,
          categories(id, name, type),
          item_variants(id, is_active)`,
         { count: 'exact' },
@@ -175,7 +175,7 @@ export class ItemsRepository extends ScopedRepository {
       branchId,
     )
       .select(
-        `id, name, type, operation_type, price, has_inventory, has_variants, is_active, created_at, sku, sku_source, image_url,
+        `id, name, type, operation_type, price, is_open_price, has_inventory, has_variants, is_active, created_at, sku, sku_source, image_url,
          costing_method, standard_cost,
          categories(id, name, type),
          item_variants(id, name, price_adjustment, sku, stock_quantity, is_active)`,

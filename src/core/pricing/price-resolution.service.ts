@@ -70,7 +70,8 @@ export type RejectionReasonCode =
   | 'limit_exceeded'
   | 'reason_required'
   | 'zero_price_not_allowed'
-  | 'combine_with_discount_not_allowed';
+  | 'combine_with_discount_not_allowed'
+  | 'open_price_required';
 
 interface EffectivePolicy {
   allow_discount: boolean | null;
@@ -118,19 +119,37 @@ export class PriceResolutionService {
   async resolvePrice(
     input: PriceResolutionInput,
   ): Promise<PriceResolutionResult> {
-    const official = await this.resolveOfficialPrice(
+    const resolved = await this.resolveOfficialPrice(
       input.itemId,
       input.variantId,
       input.tenantId,
     );
 
-    if (official === NOT_FOUND) {
+    if (resolved === NOT_FOUND) {
       return {
         kind: 'rejected',
         officialUnitPrice: 0,
         requestedUnitPrice: input.requestedUnitPrice,
         reasonCode: 'item_or_variant_not_found',
       };
+    }
+    const official = resolved.price;
+
+    // Open-price item: it has no official price — the cashier-entered price IS
+    // the price. It must be a real positive amount (never 0). Treated as a normal
+    // sale at that price: no override policy/permission/audit applies, because
+    // nothing is being overridden.
+    if (resolved.isOpenPrice) {
+      const requested = input.requestedUnitPrice;
+      if (!Number.isFinite(requested) || requested <= 0) {
+        return {
+          kind: 'rejected',
+          officialUnitPrice: 0,
+          requestedUnitPrice: requested,
+          reasonCode: 'open_price_required',
+        };
+      }
+      return { kind: 'no_override', officialUnitPrice: requested };
     }
 
     // Case: official=0, requested>0 — short-circuit before Role/Permission/
@@ -324,18 +343,22 @@ export class PriceResolutionService {
     variantId: string | undefined,
     tenantId: string,
   ): Promise<number | null> {
-    const official = await this.resolveOfficialPrice(itemId, variantId, tenantId);
-    return official === NOT_FOUND ? null : official;
+    const resolved = await this.resolveOfficialPrice(
+      itemId,
+      variantId,
+      tenantId,
+    );
+    return resolved === NOT_FOUND ? null : resolved.price;
   }
 
   private async resolveOfficialPrice(
     itemId: string,
     variantId: string | undefined,
     tenantId: string,
-  ): Promise<number | typeof NOT_FOUND> {
+  ): Promise<{ price: number; isOpenPrice: boolean } | typeof NOT_FOUND> {
     const { data: item, error: itemError } = await this.supabase
       .from('items')
-      .select('price, is_active, deleted_at')
+      .select('price, is_open_price, is_active, deleted_at')
       .eq('id', itemId)
       .eq('tenant_id', tenantId)
       .maybeSingle();
@@ -349,8 +372,10 @@ export class PriceResolutionService {
       return NOT_FOUND;
     }
 
+    const isOpenPrice = item.is_open_price === true;
+
     if (!variantId) {
-      return Number(item.price);
+      return { price: Number(item.price), isOpenPrice };
     }
 
     const { data: variant, error: variantError } = await this.supabase
@@ -369,7 +394,10 @@ export class PriceResolutionService {
       return NOT_FOUND;
     }
 
-    return Number(item.price) + Number(variant.price_adjustment);
+    return {
+      price: Number(item.price) + Number(variant.price_adjustment),
+      isOpenPrice,
+    };
   }
 
   private async resolveEffectivePolicy(
