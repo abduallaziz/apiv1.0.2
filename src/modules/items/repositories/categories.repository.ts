@@ -46,6 +46,33 @@ export class CategoriesRepository extends ScopedRepository {
     return data;
   }
 
+  /**
+   * An ACTIVE category with this name (case-insensitive, matched literally) in
+   * the same tenant — and branch, under isolation. Used to refuse duplicates:
+   * branch publishing matches categories by name, so two with one name would
+   * be merged ambiguously.
+   */
+  async findActiveByName(
+    tenantId: string,
+    name: string,
+    branchId?: string | null,
+    excludeId?: string,
+  ): Promise<{ id: string } | null> {
+    let query = this.scoped('categories', tenantId, branchId)
+      .select('id')
+      .eq('is_active', true)
+      // Escape % _ \ so the name is compared literally.
+      .ilike(
+        'name',
+        name.replace(/[\\%_]/g, (c) => `\\${c}`),
+      )
+      .limit(1);
+    if (excludeId) query = query.neq('id', excludeId);
+    const { data, error } = await query;
+    if (error) throw error;
+    return data?.[0] ?? null;
+  }
+
   async create(
     tenantId: string,
     payload: Record<string, unknown>,
