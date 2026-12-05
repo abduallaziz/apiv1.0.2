@@ -191,7 +191,7 @@ export class PriceResolutionService {
       };
     }
 
-    const hasPermission = await this.permissionsService.hasPermissionForUser(
+    const hasPermission = await this.permissionsService.hasPermissionForEnforcedMode(
       input.userId,
       'invoice.price_override',
       input.tenantId,

@@ -762,3 +762,115 @@ describe('PermissionsService.getEnforcedKeysForUser (/auth/me = what the guard e
     });
   });
 });
+
+describe('PermissionsService.hasPermissionForEnforcedMode (services without a JWT)', () => {
+  const TENANT = 'tenant-a';
+  const original = process.env.ENFORCE_HYBRID_PERMISSIONS;
+  afterEach(() => {
+    if (original === undefined) delete process.env.ENFORCE_HYBRID_PERMISSIONS;
+    else process.env.ENFORCE_HYBRID_PERMISSIONS = original;
+  });
+
+  function svc(f: {
+    users?: Record<string, { role: string }>;
+    userRoles?: Record<string, string[]>;
+    userOverrides?: Record<
+      string,
+      { permission_key: string; action: 'GRANT' | 'DENY' }[]
+    >;
+  }) {
+    const supabase = buildFakeSupabase({
+      globalGrants: { cashier: ['invoice.price_override'], none: [] },
+      systemRoleIds: { acct: 'acct-id' },
+      overrides: {
+        [`${TENANT}:acct-id`]: [
+          { permission_key: 'invoice.price_override', is_granted: true },
+        ],
+      },
+      allPermissionKeys: ['invoice.price_override'],
+      ...f,
+    });
+    return new PermissionsService(supabase as any, buildNoopCache());
+  }
+
+  describe('legacy (default)', () => {
+    beforeEach(() => delete process.env.ENFORCE_HYBRID_PERMISSIONS);
+
+    it('uses the primary role from users.role', async () => {
+      const s = svc({ users: { u1: { role: 'cashier' } } });
+      await expect(
+        s.hasPermissionForEnforcedMode('u1', 'invoice.price_override', TENANT),
+      ).resolves.toBe(true);
+    });
+
+    it('custom role is not honoured (same as the guard)', async () => {
+      const s = svc({
+        users: { u1: { role: 'none' } },
+        userRoles: { u1: ['acct'] },
+      });
+      await expect(
+        s.hasPermissionForEnforcedMode('u1', 'invoice.price_override', TENANT),
+      ).resolves.toBe(false);
+    });
+
+    it('per-user GRANT is not honoured; owner is allowed', async () => {
+      const s = svc({
+        users: { u1: { role: 'none' }, u2: { role: 'owner' } },
+        userOverrides: {
+          u1: [{ permission_key: 'invoice.price_override', action: 'GRANT' }],
+        },
+      });
+      await expect(
+        s.hasPermissionForEnforcedMode('u1', 'invoice.price_override', TENANT),
+      ).resolves.toBe(false);
+      await expect(
+        s.hasPermissionForEnforcedMode('u2', 'invoice.price_override', TENANT),
+      ).resolves.toBe(true);
+    });
+
+    it('unknown user fails closed', async () => {
+      await expect(
+        svc({}).hasPermissionForEnforcedMode(
+          'ghost',
+          'invoice.price_override',
+          TENANT,
+        ),
+      ).resolves.toBe(false);
+    });
+  });
+
+  describe('hybrid enforced', () => {
+    beforeEach(() => {
+      process.env.ENFORCE_HYBRID_PERMISSIONS = 'true';
+    });
+
+    it('custom role is honoured', async () => {
+      const s = svc({ userRoles: { u1: ['acct'] } });
+      await expect(
+        s.hasPermissionForEnforcedMode(
+          'u1',
+          'invoice.price_override',
+          TENANT,
+          'none',
+        ),
+      ).resolves.toBe(true);
+    });
+
+    it('per-user DENY beats the base role', async () => {
+      const s = svc({
+        userRoles: { u1: ['cashier'] },
+        userOverrides: {
+          u1: [{ permission_key: 'invoice.price_override', action: 'DENY' }],
+        },
+      });
+      await expect(
+        s.hasPermissionForEnforcedMode(
+          'u1',
+          'invoice.price_override',
+          TENANT,
+          'cashier',
+        ),
+      ).resolves.toBe(false);
+    });
+  });
+});

@@ -82,7 +82,16 @@ export async function resolveUserPermission(
     );
   }
 
-  return enforceHybridPermissions() && hybridGranted !== null
-    ? hybridGranted
-    : legacyGranted;
+  if (enforceHybridPermissions()) {
+    // Hybrid is the enforced source. If it could not be computed, fail closed:
+    // falling back to legacy could grant a key a per-user DENY removes.
+    if (hybridGranted === null) {
+      logger.error(
+        `[Permissions] hybrid enforced but unresolved, denying user=${user.sub} key=${requiredPermission}`,
+      );
+      return false;
+    }
+    return hybridGranted;
+  }
+  return legacyGranted;
 }

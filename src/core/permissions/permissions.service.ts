@@ -162,6 +162,40 @@ export class PermissionsService {
     return Array.from(granted);
   }
 
+  // Permission check for callers that have a user id but no JWT (services such
+  // as price override), decided the way the guard decides: hybrid when
+  // ENFORCE_HYBRID_PERMISSIONS=true, otherwise the legacy single-role check on
+  // the primary role. Fails closed: an unknown user or an unreadable role is
+  // "not granted", never a fallback to a broader set.
+  async hasPermissionForEnforcedMode(
+    userId: string,
+    permissionKey: string,
+    tenantId?: string | null,
+    primaryRole?: string | null,
+  ): Promise<boolean> {
+    if (enforceHybridPermissions()) {
+      return this.hasPermissionForUser(
+        userId,
+        permissionKey,
+        tenantId,
+        primaryRole,
+      );
+    }
+    let role = primaryRole ?? null;
+    if (!role) {
+      const { data, error } = await this.supabase
+        .from('users')
+        .select('role')
+        .eq('id', userId)
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (error) return false;
+      role = (data as { role?: string } | null)?.role ?? null;
+    }
+    if (!role) return false;
+    return this.hasPermission(role, permissionKey, tenantId);
+  }
+
   // What /auth/me must show: exactly the set the guard enforces right now.
   //  - ENFORCE_HYBRID_PERMISSIONS=true: the hybrid set (getEffectiveKeysForUser).
   //  - otherwise (default): the legacy set the guard actually uses - the primary

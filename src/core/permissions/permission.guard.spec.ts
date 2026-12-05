@@ -144,4 +144,26 @@ describe('PermissionGuard — Phase C shadow mode', () => {
     await expect(guard.canActivate(context)).resolves.toBe(true);
     expect(loggerErrorSpy).toHaveBeenCalled();
   });
+  it('hybrid enforced + hybrid check throws: fails closed (no fallback to a broader legacy grant)', async () => {
+    process.env.ENFORCE_HYBRID_PERMISSIONS = 'true';
+    const permissionsService = {
+      hasPermission: jest.fn().mockResolvedValue(true), // legacy would grant
+      hasPermissionForUser: jest.fn().mockRejectedValue(new Error('boom')),
+    };
+    const guard = new PermissionGuard(
+      buildReflector('expenses.view'),
+      permissionsService as any,
+    );
+    jest.spyOn((guard as any).logger, 'error').mockImplementation(() => {});
+    const context = buildContext({
+      sub: 'u5',
+      role: 'manager',
+      roles: ['manager'],
+      tenant_id: TENANT_A,
+    });
+
+    await expect(guard.canActivate(context)).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
 });

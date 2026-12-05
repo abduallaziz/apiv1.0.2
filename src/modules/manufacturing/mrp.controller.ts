@@ -62,6 +62,6 @@ export class MrpController {
     @GetTenant() tenant: TenantContext,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.mrpService.convert(id, tenant.tenantId, user.role, user.sub);
+    return this.mrpService.convert(id, tenant.tenantId, user);
   }
 }
