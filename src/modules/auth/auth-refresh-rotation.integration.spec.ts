@@ -7,6 +7,7 @@ import { randomUUID, createHash, randomBytes } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import { JwtService } from '@nestjs/jwt';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { Client as PgClient } from 'pg';
 import { AuthService } from './auth.service';
 
 jest.setTimeout(120000);
@@ -24,6 +25,7 @@ interface Outcome {
 describe('AUTH-1 atomic refresh rotation (real DB)', () => {
   let db: SupabaseClient;
   let auth: AuthService;
+  let authNoRecovery: AuthService;
   const tenantId = randomUUID();
   const audits: Array<{
     action: string;
@@ -114,8 +116,26 @@ describe('AUTH-1 atomic refresh rotation (real DB)', () => {
         k === 'JWT_SECRET'
           ? 'it-secret'
           : (process.env[k] ?? 'http://127.0.0.1:1'),
-      get: () => undefined,
+      get: (k: string) =>
+        k === 'AUTH_REFRESH_RECOVERY_ENABLED' ? 'true' : undefined,
     };
+    const mk = (config: unknown) =>
+      new AuthService(
+        db,
+        {} as never,
+        new JwtService({
+          secret: 'it-secret',
+          signOptions: { expiresIn: '15m' },
+        }),
+        config as never,
+        { log: () => Promise.resolve() } as never,
+        { validate: () => Promise.resolve() } as never,
+        {
+          getEnforcedKeysForUser: () => Promise.resolve([]),
+          getKeysForRole: () => Promise.resolve([]),
+        } as never,
+      );
+    authNoRecovery = mk({ ...cfg, get: () => undefined });
     auth = new AuthService(
       db,
       {} as never,
@@ -490,6 +510,224 @@ describe('AUTH-1 atomic refresh rotation (real DB)', () => {
         code: 'tenant_inactive',
       });
       await db.from('tenants').update({ status: 'active' }).eq('id', tenantId);
+    });
+  });
+
+  describe('AUTH-1 final review additions', () => {
+    const pgOpen = async (): Promise<PgClient> => {
+      const c = new PgClient({ connectionString: process.env.DATABASE_URL });
+      await c.connect();
+      return c;
+    };
+    const tokenRow = async (token: string) =>
+      (
+        await db
+          .from('refresh_tokens')
+          .select('*')
+          .eq('token_hash', sha(token))
+          .single()
+      ).data as {
+        id: string;
+        is_used: boolean;
+        rotated_request_hash: string | null;
+      };
+
+    it('recovery is OFF unless the server flag is set: the request id is ignored and never stored', async () => {
+      const u = await makeUser();
+      const l = await login(u.email);
+      const r = rid();
+      const a = await authNoRecovery.refresh(
+        { refresh_token: l.refresh_token, refresh_request_id: r },
+        'i',
+        'u',
+      );
+      expect(a.refresh_token).toBeTruthy();
+      expect((await tokenRow(l.refresh_token)).rotated_request_hash).toBeNull();
+      await expect(
+        authNoRecovery.refresh(
+          { refresh_token: l.refresh_token, refresh_request_id: r },
+          'i',
+          'u',
+        ),
+      ).rejects.toMatchObject({ status: 401 });
+      expect(await sessionRevoked(l.user.session_id)).toBe(true);
+    });
+
+    it('expiry is judged AFTER waiting for locks (clock_timestamp, not the transaction start)', async () => {
+      const u = await makeUser();
+      const l = await login(u.email);
+      await db
+        .from('refresh_tokens')
+        .update({ expires_at: new Date(Date.now() + 1500).toISOString() })
+        .eq('token_hash', sha(l.refresh_token));
+      const c = await pgOpen();
+      await c.query('BEGIN');
+      await c.query(
+        'SELECT 1 FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE',
+        [sha(l.refresh_token)],
+      );
+      const pending = refresh(l.refresh_token); // starts valid, blocks on the token lock
+      await new Promise((r) => setTimeout(r, 2500)); // the token expires while it waits
+      await c.query('COMMIT');
+      await c.end();
+      expect(await pending).toMatchObject({
+        ok: false,
+        code: 'refresh_expired',
+      });
+    });
+
+    it('the recovery window is judged AFTER waiting for locks', async () => {
+      const u = await makeUser();
+      const l = await login(u.email);
+      const r = rid();
+      await refresh(l.refresh_token, r);
+      await db
+        .from('refresh_tokens')
+        .update({ used_at: new Date(Date.now() - 118_000).toISOString() })
+        .eq('token_hash', sha(l.refresh_token));
+      const c = await pgOpen();
+      await c.query('BEGIN');
+      await c.query(
+        'SELECT 1 FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE',
+        [sha(l.refresh_token)],
+      );
+      const pending = refresh(l.refresh_token, r); // 118 s old when it starts: inside the window
+      await new Promise((x) => setTimeout(x, 3500)); // 121 s once it gets the lock
+      await c.query('COMMIT');
+      await c.end();
+      expect(await pending).toMatchObject({ ok: false, code: 'refresh_reuse' });
+    });
+
+    it('a successor that belongs to another session or user is never recovered (fail closed)', async () => {
+      const u = await makeUser();
+      const l = await login(u.email);
+      const other = await login(u.email);
+      const r = rid();
+      await refresh(l.refresh_token, r);
+      // corrupt the link: point the successor at a token of ANOTHER session
+      const foreign = await tokenRow(other.refresh_token);
+      await db
+        .from('refresh_tokens')
+        .update({ successor_token_id: foreign.id })
+        .eq('token_hash', sha(l.refresh_token));
+      expect(await refresh(l.refresh_token, r)).toMatchObject({
+        ok: false,
+        code: 'refresh_reuse',
+      });
+      expect((await tokenRow(other.refresh_token)).is_used).toBe(false); // the foreign token was not touched
+    });
+
+    it('tokens issued by the previous API build (old columns only) still rotate; old-style consumed tokens are reuse', async () => {
+      const u = await makeUser();
+      const l = await login(u.email);
+      // what the previous build writes: only the original columns
+      const legacy = randomBytes(64).toString('hex');
+      await db.from('refresh_tokens').insert({
+        user_id: u.id,
+        session_id: l.user.session_id,
+        token_hash: sha(legacy),
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        is_used: false,
+      });
+      expect((await refresh(legacy)).ok).toBe(true);
+      // an old-build style "consume": is_used=true with no used_at / request hash
+      const l2 = await login(u.email);
+      await db
+        .from('refresh_tokens')
+        .update({ is_used: true })
+        .eq('token_hash', sha(l2.refresh_token));
+      expect(await refresh(l2.refresh_token, rid())).toMatchObject({
+        code: 'refresh_reuse',
+      });
+    });
+
+    it('logout now revokes the session FIRST: a racing refresh is never reported as token reuse', async () => {
+      const u = await makeUser();
+      const outcomes: Record<string, number> = {};
+      for (let i = 0; i < 60; i++) {
+        const l = await login(u.email);
+        const [rf] = await Promise.all([
+          refresh(l.refresh_token),
+          auth.logout(u.id, l.user.session_id, 'i', 'u', 'cashier', tenantId),
+        ]);
+        const k = rf.ok ? 'ok' : (rf.code ?? 'other');
+        outcomes[k] = (outcomes[k] ?? 0) + 1;
+        expect(await sessionRevoked(l.user.session_id)).toBe(true);
+      }
+      expect(outcomes['refresh_reuse']).toBeUndefined();
+      expect(
+        Object.keys(outcomes).every((k) =>
+          ['ok', 'session_revoked'].includes(k),
+        ),
+      ).toBe(true);
+    });
+
+    it('revoke-session / revoke-all vs normal AND recovery rotation: no 503, no deadlock, session always revoked', async () => {
+      const u = await makeUser();
+      const acts: Array<[string, (sid: string) => Promise<unknown>]> = [
+        [
+          'revoke-session',
+          (sid) =>
+            auth.revokeSession(
+              { session_id: sid },
+              u.id,
+              'cashier',
+              tenantId,
+              'i',
+              'u',
+            ),
+        ],
+        ['revoke-all', () => auth.revokeAllSessionsForUser(u.id, tenantId)],
+      ];
+      for (const [name, act] of acts) {
+        for (const recovery of [false, true]) {
+          for (let i = 0; i < 40; i++) {
+            const l = await login(u.email);
+            let tok = l.refresh_token;
+            for (let k = 0; k < 3; k++)
+              tok = (await refresh(tok)).tokens.refresh_token;
+            const r = recovery ? rid() : undefined;
+            if (r) await refresh(tok, r); // the response of this rotation is "lost"
+            const [rf, ar] = await Promise.allSettled([
+              refresh(tok, r),
+              act(l.user.session_id),
+            ]);
+            expect({ name, recovery, act: ar.status }).toEqual({
+              name,
+              recovery,
+              act: 'fulfilled',
+            });
+            if (rf.status === 'fulfilled')
+              expect(rf.value.status).not.toBe(503);
+            expect(await sessionRevoked(l.user.session_id)).toBe(true);
+          }
+        }
+      }
+    });
+
+    it('a failed session revoke is surfaced (503), never swallowed', async () => {
+      const failing = {
+        from: () => ({
+          update: () => ({
+            in: () =>
+              Promise.resolve({ error: { code: '57014', message: 'x' } }),
+          }),
+        }),
+      };
+      const svc = new (AuthService as unknown as new (
+        ...a: unknown[]
+      ) => AuthService)(
+        failing,
+        {},
+        new JwtService({ secret: 'x' }),
+        { getOrThrow: () => 'http://127.0.0.1:1', get: () => undefined },
+        { log: () => Promise.resolve() },
+        {},
+        {},
+      );
+      await expect(
+        svc.logout('u', 's', 'i', 'ua', 'cashier', null),
+      ).rejects.toMatchObject({ status: 503 });
     });
   });
 

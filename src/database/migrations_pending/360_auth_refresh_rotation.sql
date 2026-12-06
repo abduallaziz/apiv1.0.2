@@ -20,6 +20,9 @@
 --      within p_recovery_window_seconds counted from the ORIGINAL rotation, never extended) gets a fresh
 --      successor; the lost successor is superseded so only one live token ever exists per session lineage.
 --
+-- Time: now() is the transaction START and would hide time spent waiting for locks, so expiry and the
+-- recovery window are evaluated with clock_timestamp() AFTER every lock is held.
+--
 -- Lock order (always): device_sessions -> refresh_tokens (presented, then successor) -> users -> tenants.
 -- The function never waits for a lock while holding a later one in another order, and application code
 -- touches these tables only through single statements, so no cycle is possible (see the integration spec).
@@ -28,6 +31,10 @@
 
 BEGIN;
 
+-- Fail fast instead of queueing behind (and in front of) live logins/refreshes if the table is busy:
+-- the migration can simply be re-run in a quieter moment. Everything below is metadata-only.
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE refresh_tokens
   ADD COLUMN IF NOT EXISTS used_at            timestamptz,
   ADD COLUMN IF NOT EXISTS rotated_request_hash text,
@@ -35,16 +42,11 @@ ALTER TABLE refresh_tokens
   ADD COLUMN IF NOT EXISTS recovery_count     integer NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS superseded_at      timestamptz;
 
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'refresh_tokens_successor_fkey'
-  ) THEN
-    ALTER TABLE refresh_tokens
-      ADD CONSTRAINT refresh_tokens_successor_fkey
-      FOREIGN KEY (successor_token_id) REFERENCES refresh_tokens(id) ON DELETE SET NULL;
-  END IF;
-END $$;
+-- No foreign key on successor_token_id on purpose: validating it would lock the whole table against
+-- writes, and without an index every token delete (user/tenant cascade) would scan the table. The
+-- function checks the successor's user and session itself. This DROP only matters for a database that
+-- applied the earlier draft of this file (local/test only; it was never applied anywhere else).
+ALTER TABLE refresh_tokens DROP CONSTRAINT IF EXISTS refresh_tokens_successor_fkey;
 
 CREATE OR REPLACE FUNCTION fn_rotate_refresh_token(
   p_token_hash               text,
@@ -65,7 +67,7 @@ DECLARE
   v_user      users%ROWTYPE;
   v_ten_inactive boolean := false;
   v_new_id    uuid;
-  v_now       timestamptz := now();
+  v_now       timestamptz;
   v_ids       jsonb;
 BEGIN
   IF p_token_hash IS NULL OR p_new_token_hash IS NULL OR p_new_expires_at IS NULL THEN
@@ -95,15 +97,15 @@ BEGIN
   -- 3) lock order step 2: the presented token (re-read under the lock: a concurrent rotation of the
   --    same token has committed by now and is visible here).
   SELECT * INTO v_tok FROM refresh_tokens WHERE id = v_peek.id FOR UPDATE;
+  -- explicit: the row must still exist and belong to the locked session and its user
+  IF NOT FOUND OR v_tok.session_id <> v_sess.id OR v_tok.user_id <> v_sess.user_id THEN
+    RETURN v_ids || jsonb_build_object('status', 'invalid');
+  END IF;
 
   IF v_tok.superseded_at IS NOT NULL THEN
     -- a successor that was replaced by a recovery; dead, but NOT evidence of theft (the client may have
     -- received the responses out of order). Never revokes the session.
     RETURN v_ids || jsonb_build_object('status', 'superseded');
-  END IF;
-
-  IF v_tok.expires_at < v_now THEN
-    RETURN v_ids || jsonb_build_object('status', 'expired');
   END IF;
 
   -- 4) user + tenant, shared locks, same transaction.
@@ -123,6 +125,13 @@ BEGIN
     END IF;
   END IF;
 
+  -- every lock is held now: take the decision time here, not at transaction start
+  v_now := clock_timestamp();
+
+  IF v_tok.expires_at < v_now THEN
+    RETURN v_ids || jsonb_build_object('status', 'expired');
+  END IF;
+
   IF v_tok.is_used THEN
     -- Already consumed. Either a legitimate retry of a rotation whose response was lost (needs the SAME
     -- request id, inside a window anchored at the original rotation, and an unused successor), or reuse.
@@ -135,7 +144,11 @@ BEGIN
        AND v_tok.recovery_count < p_max_recoveries THEN
 
       SELECT * INTO v_succ FROM refresh_tokens WHERE id = v_tok.successor_token_id FOR UPDATE;
-      IF FOUND AND NOT v_succ.is_used AND v_succ.superseded_at IS NULL THEN
+      -- the successor must be the same user's and session's, still unused and not superseded;
+      -- anything else is not a recoverable retry and falls through to the reuse handling (fail closed)
+      IF FOUND
+         AND v_succ.session_id = v_tok.session_id AND v_succ.user_id = v_tok.user_id
+         AND NOT v_succ.is_used AND v_succ.superseded_at IS NULL THEN
         UPDATE refresh_tokens
            SET is_used = true, used_at = v_now, superseded_at = v_now
          WHERE id = v_succ.id;
@@ -198,7 +211,6 @@ COMMIT;
 
 -- ROLLBACK (manual, data-safe; the code keeps working only if the previous API build is redeployed first):
 --   DROP FUNCTION IF EXISTS fn_rotate_refresh_token(text, text, timestamptz, text, integer, integer);
---   ALTER TABLE refresh_tokens DROP CONSTRAINT IF EXISTS refresh_tokens_successor_fkey;
 --   ALTER TABLE refresh_tokens DROP COLUMN IF EXISTS used_at, DROP COLUMN IF EXISTS rotated_request_hash,
 --     DROP COLUMN IF EXISTS successor_token_id, DROP COLUMN IF EXISTS recovery_count,
 --     DROP COLUMN IF EXISTS superseded_at;

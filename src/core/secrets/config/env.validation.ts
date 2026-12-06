@@ -52,6 +52,10 @@ export const envValidationSchema = Joi.object({
   // ── Auth ─────────────────────────────────────────────
   JWT_SECRET: Joi.string().min(32).required(),
   JWT_EXPIRES_IN: Joi.string().default('15m'),
+  // AUTH-1: lost-refresh-response recovery. Keep 'false' until the AUTH-3 client ships.
+  AUTH_REFRESH_RECOVERY_ENABLED: Joi.string()
+    .valid('true', 'false')
+    .default('false'),
   JWT_REFRESH_EXPIRY: Joi.string().default('7d'),
 
   // ── Redis ─────────────────────────────────────────────
@@ -62,8 +66,12 @@ export const envValidationSchema = Joi.object({
   // production it is refused unless explicitly opted into (and logged) —
   // otherwise a misconfigured deploy would hand out paid plans for free.
   PAYMENT_PROVIDER: Joi.string().valid('stripe', 'mock').default('mock'),
-  ALLOW_QA_EXEMPTION_IN_PRODUCTION: Joi.string().valid('true', 'false').optional(),
-  ALLOW_MOCK_PAYMENT_IN_PRODUCTION: Joi.string().valid('true', 'false').optional(),
+  ALLOW_QA_EXEMPTION_IN_PRODUCTION: Joi.string()
+    .valid('true', 'false')
+    .optional(),
+  ALLOW_MOCK_PAYMENT_IN_PRODUCTION: Joi.string()
+    .valid('true', 'false')
+    .optional(),
   STRIPE_SECRET_KEY: Joi.when('PAYMENT_PROVIDER', {
     is: 'stripe',
     then: Joi.string().pattern(/^sk_/).required(),

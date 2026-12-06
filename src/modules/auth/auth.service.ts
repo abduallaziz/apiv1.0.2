@@ -741,6 +741,10 @@ export class AuthService {
   // AUTH-1: the whole rotation (validate session/user/tenant, consume the old token, store the new one)
   // runs inside fn_rotate_refresh_token, one transaction. A database error is a 503, never a 401: the
   // client must keep its stored token instead of signing the user out.
+  private recoveryEnabled(): boolean {
+    return this.config.get<string>('AUTH_REFRESH_RECOVERY_ENABLED') === 'true';
+  }
+
   async refresh(dto: RefreshDto, ip: string, userAgent: string) {
     const sha = (v: string) =>
       crypto.createHash('sha256').update(v).digest('hex');
@@ -752,9 +756,12 @@ export class AuthService {
       p_token_hash: sha(dto.refresh_token),
       p_new_token_hash: sha(new_refresh_token),
       p_new_expires_at: expiresAt.toISOString(),
-      p_request_hash: dto.refresh_request_id
-        ? sha(dto.refresh_request_id)
-        : null,
+      // Lost-response recovery stays OFF until AUTH-3 ships a client that can use it safely: with the flag
+      // unset the request id is ignored (never stored), so the database can never recover a response.
+      p_request_hash:
+        dto.refresh_request_id && this.recoveryEnabled()
+          ? sha(dto.refresh_request_id)
+          : null,
       p_recovery_window_seconds: REFRESH_RECOVERY_WINDOW_SECONDS,
     });
     const data = rpc.data as RotateResult | null;
@@ -895,16 +902,7 @@ export class AuthService {
     role: string,
     tenantId: string | null,
   ) {
-    await this.supabase
-      .from('refresh_tokens')
-      .update({ is_used: true })
-      .eq('session_id', sessionId)
-      .eq('is_used', false);
-
-    await this.supabase
-      .from('device_sessions')
-      .update({ is_revoked: true })
-      .eq('id', sessionId);
+    await this.revokeSessionRows([sessionId]);
 
     await this.auditService.log({
       tenant_id: tenantId,
@@ -1008,15 +1006,7 @@ export class AuthService {
       throw new ForbiddenException('Cannot revoke another user session');
     }
 
-    await this.supabase
-      .from('device_sessions')
-      .update({ is_revoked: true })
-      .eq('id', dto.session_id);
-
-    await this.supabase
-      .from('refresh_tokens')
-      .update({ is_used: true })
-      .eq('session_id', dto.session_id);
+    await this.revokeSessionRows([dto.session_id]);
 
     await this.auditService.log({
       tenant_id: tenantId,
@@ -1037,25 +1027,50 @@ export class AuthService {
   // revokeSession above (mark device_sessions revoked + refresh_tokens used) so a
   // disabled employee's existing tokens stop working on their next refresh.
   async revokeAllSessionsForUser(userId: string, tenantId: string) {
-    const { data: sessions } = await this.supabase
+    const { data: sessions, error } = await this.supabase
       .from('device_sessions')
       .select<string, IdRow>('id')
       .eq('user_id', userId)
       .eq('tenant_id', tenantId)
       .eq('is_revoked', false);
+    if (error) {
+      this.logger.error(
+        `revokeAllSessionsForUser lookup failed: ${error.code}`,
+      );
+      throw new ServiceUnavailableException('Could not revoke the sessions');
+    }
 
-    const sessionIds = (sessions ?? []).map((s) => s.id);
+    await this.revokeSessionRows((sessions ?? []).map((x) => x.id));
+  }
+
+  // AUTH-1: device_sessions.is_revoked is THE security authority (fn_rotate_refresh_token checks it under
+  // a row lock and never clears it). It is written FIRST and its failure is surfaced, never swallowed.
+  // Marking the session's still-unused refresh tokens afterwards is hygiene only: it touches unused rows
+  // only (never the rows a rotation is working on) and its failure is logged, not fatal.
+  private async revokeSessionRows(sessionIds: string[]): Promise<void> {
     if (sessionIds.length === 0) return;
 
-    await this.supabase
+    const { error } = await this.supabase
       .from('device_sessions')
       .update({ is_revoked: true })
       .in('id', sessionIds);
+    if (error) {
+      this.logger.error(
+        `session revoke failed: ${error.code ?? ''} ${error.message}`,
+      );
+      throw new ServiceUnavailableException('Could not revoke the session');
+    }
 
-    await this.supabase
+    const { error: tokenError } = await this.supabase
       .from('refresh_tokens')
       .update({ is_used: true })
-      .in('session_id', sessionIds);
+      .in('session_id', sessionIds)
+      .eq('is_used', false);
+    if (tokenError) {
+      this.logger.warn(
+        `refresh token cleanup after revoke failed: ${tokenError.code ?? ''}`,
+      );
+    }
   }
 
   async getSessions(userId: string) {
