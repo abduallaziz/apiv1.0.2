@@ -69,7 +69,8 @@ export class AuthController {
     const result = await this.authService.login(dto, ip, userAgent);
 
     const native = isNativeClient(req);
-    if (!native) res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTIONS);
+    if (!native)
+      res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTIONS);
 
     return {
       access_token: result.access_token,
@@ -115,20 +116,31 @@ export class AuthController {
     // native clients send the token in the body; browsers only via the cookie
     const refreshToken = native
       ? body?.refresh_token
-      : req.cookies?.[REFRESH_COOKIE];
+      : (req.cookies?.[REFRESH_COOKIE] as string | undefined);
 
     if (!refreshToken) {
       res.status(401).json({ message: 'No refresh token' });
       return;
     }
 
+    // optional: lets the server recover a refresh response that was lost on the way (AUTH-1)
+    const requestId = body?.refresh_request_id;
+    if (
+      requestId !== undefined &&
+      !/^[A-Za-z0-9_-]{16,128}$/.test(String(requestId))
+    ) {
+      res.status(400).json({ message: 'Invalid refresh_request_id' });
+      return;
+    }
+
     const result = await this.authService.refresh(
-      { refresh_token: refreshToken },
+      { refresh_token: refreshToken, refresh_request_id: requestId },
       ip,
       userAgent,
     );
 
-    if (!native) res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTIONS);
+    if (!native)
+      res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTIONS);
 
     return {
       access_token: result.access_token,

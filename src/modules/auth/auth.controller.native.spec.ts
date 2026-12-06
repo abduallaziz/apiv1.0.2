@@ -29,10 +29,16 @@ function build() {
   return { controller, authService, res };
 }
 
-const req = (headers: Record<string, string> = {}, cookies: Record<string, string> = {}) =>
-  ({ headers, cookies, ip: '1.1.1.1', socket: {} }) as never;
+const req = (
+  headers: Record<string, string> = {},
+  cookies: Record<string, string> = {},
+) => ({ headers, cookies, ip: '1.1.1.1', socket: {} }) as never;
 
-const LOGIN_DTO = { email: 'a@b.com', password: 'secret1', device_name: 'Sunmi' } as never;
+const LOGIN_DTO = {
+  email: 'a@b.com',
+  password: 'secret1',
+  device_name: 'Sunmi',
+} as never;
 
 describe('AuthController native client mode (G1)', () => {
   it('web login: sets the cookie and puts NO refresh token in the body', async () => {
@@ -45,9 +51,16 @@ describe('AuthController native client mode (G1)', () => {
 
   it('android login: refresh token in the body, no cookie', async () => {
     const { controller, res } = build();
-    const r = await controller.login(LOGIN_DTO, req({ 'x-sefay-client': 'android' }), res as never);
+    const r = await controller.login(
+      LOGIN_DTO,
+      req({ 'x-sefay-client': 'android' }),
+      res as never,
+    );
     expect(res.cookie).not.toHaveBeenCalled();
-    expect(r).toMatchObject({ refresh_token: 'refresh-secret', access_token: 'access' });
+    expect(r).toMatchObject({
+      refresh_token: 'refresh-secret',
+      access_token: 'access',
+    });
   });
 
   it('web refresh: reads the cookie only (a body token is ignored) and sets the cookie again', async () => {
@@ -57,7 +70,11 @@ describe('AuthController native client mode (G1)', () => {
       res as never,
       { refresh_token: 'body-token' },
     );
-    expect(authService.refresh).toHaveBeenCalledWith({ refresh_token: 'cookie-token' }, expect.anything(), expect.anything());
+    expect(authService.refresh).toHaveBeenCalledWith(
+      { refresh_token: 'cookie-token' },
+      expect.anything(),
+      expect.anything(),
+    );
     expect(res.cookie).toHaveBeenCalledTimes(1);
     expect(r).not.toHaveProperty('refresh_token');
   });
@@ -69,9 +86,47 @@ describe('AuthController native client mode (G1)', () => {
       res as never,
       { refresh_token: 'body-token' },
     );
-    expect(authService.refresh).toHaveBeenCalledWith({ refresh_token: 'body-token' }, expect.anything(), expect.anything());
+    expect(authService.refresh).toHaveBeenCalledWith(
+      { refresh_token: 'body-token' },
+      expect.anything(),
+      expect.anything(),
+    );
     expect(res.cookie).not.toHaveBeenCalled();
     expect(r).toMatchObject({ refresh_token: 'refresh-secret-2' });
+  });
+
+  it('AUTH-1: passes refresh_request_id through to the service (android and web)', async () => {
+    const { controller, authService, res } = build();
+    const id = 'abcdefghijklmnop1234';
+    await controller.refresh(
+      req({ 'x-sefay-client': 'android' }),
+      res as never,
+      { refresh_token: 'b', refresh_request_id: id },
+    );
+    expect(authService.refresh).toHaveBeenLastCalledWith(
+      { refresh_token: 'b', refresh_request_id: id },
+      expect.anything(),
+      expect.anything(),
+    );
+    await controller.refresh(req({}, { sefay_refresh: 'c' }), res as never, {
+      refresh_request_id: id,
+    });
+    expect(authService.refresh).toHaveBeenLastCalledWith(
+      { refresh_token: 'c', refresh_request_id: id },
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('AUTH-1: a malformed refresh_request_id is a 400 and never reaches the service', async () => {
+    const { controller, authService, res } = build();
+    await controller.refresh(
+      req({ 'x-sefay-client': 'android' }),
+      res as never,
+      { refresh_token: 'b', refresh_request_id: 'short' },
+    );
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(authService.refresh).not.toHaveBeenCalled();
   });
 
   it('android refresh without a body token is 401 (a cookie is not accepted in this mode)', async () => {
@@ -87,10 +142,18 @@ describe('AuthController native client mode (G1)', () => {
 
   it('the client header value is case-insensitive and any other value is treated as web', async () => {
     const { controller, res } = build();
-    const a = await controller.login(LOGIN_DTO, req({ 'x-sefay-client': 'ANDROID' }), res as never);
+    const a = await controller.login(
+      LOGIN_DTO,
+      req({ 'x-sefay-client': 'ANDROID' }),
+      res as never,
+    );
     expect(a).toHaveProperty('refresh_token');
     const { controller: c2, res: res2 } = build();
-    const b = await c2.login(LOGIN_DTO, req({ 'x-sefay-client': 'ios' }), res2 as never);
+    const b = await c2.login(
+      LOGIN_DTO,
+      req({ 'x-sefay-client': 'ios' }),
+      res2 as never,
+    );
     expect(b).not.toHaveProperty('refresh_token');
     expect(res2.cookie).toHaveBeenCalled();
   });
