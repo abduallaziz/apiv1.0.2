@@ -1,39 +1,51 @@
+import { Logger } from '@nestjs/common';
 import { BranchAuthorizationService } from './branch-authorization.service';
 import {
   InvoiceViewScopeService,
   InvoiceViewer,
+  ViewableOrder,
   toInvoiceViewer,
 } from './invoice-view-scope';
+import { resolveUserPermission } from '../permissions/permission-resolution.util';
+import { JwtPayload } from '../../shared/types/jwt-payload.type';
 
 jest.mock('../permissions/permission-resolution.util', () => ({
   resolveUserPermission: jest.fn(),
 }));
-import { resolveUserPermission } from '../permissions/permission-resolution.util';
 
 const T = 't1';
 const B1 = 'b1';
 const B2 = 'b2';
 
+const permissionMock = jest.mocked(resolveUserPermission);
+
 /** Permissions the mocked guard decision grants; a key listed in `throwing` makes the lookup fail. */
 function grant(keys: string[], throwing: string[] = []) {
-  (resolveUserPermission as jest.Mock).mockImplementation(
-    async (_p, _l, _u, key: string) => {
-      if (throwing.includes(key)) throw new Error('permission store down');
-      return keys.includes(key);
-    },
+  permissionMock.mockImplementation((_p, _l, _u, key: string) =>
+    throwing.includes(key)
+      ? Promise.reject(new Error('permission store down'))
+      : Promise.resolve(keys.includes(key)),
   );
 }
 
-/** supabase stub for the open-shift lookup: resolves to `shift` (or an error). */
+type ShiftChain = Record<
+  'select' | 'eq' | 'is' | 'order' | 'limit',
+  jest.Mock
+> & { maybeSingle: jest.Mock };
+
+/** supabase stub for the open-shift lookup: resolves to `shift` (or fails). */
 function supabaseWith(
   shift: { branch_id: string | null } | null,
   fail = false,
 ) {
-  const chain: any = {};
-  for (const m of ['select', 'eq', 'is', 'order', 'limit'])
+  const chain = {} as ShiftChain;
+  for (const m of ['select', 'eq', 'is', 'order', 'limit'] as const) {
     chain[m] = jest.fn(() => chain);
-  chain.maybeSingle = jest.fn(async () =>
-    fail ? Promise.reject(new Error('db down')) : { data: shift, error: null },
+  }
+  chain.maybeSingle = jest.fn(() =>
+    fail
+      ? Promise.reject(new Error('db down'))
+      : Promise.resolve({ data: shift, error: null }),
   );
   return { from: jest.fn(() => chain), chain };
 }
@@ -41,14 +53,31 @@ function supabaseWith(
 function build(
   shift: { branch_id: string | null } | null = null,
   fail = false,
+  branchAuthorization: Pick<
+    BranchAuthorizationService,
+    'authorizeRecordAccess'
+  > = new BranchAuthorizationService({} as never),
 ) {
   const sb = supabaseWith(shift, fail);
   const svc = new InvoiceViewScopeService(
     {} as never,
-    new BranchAuthorizationService({} as never),
+    branchAuthorization as BranchAuthorizationService,
     sb as never,
   );
   return { svc, sb };
+}
+
+function jwt(sub: string, branch: string | null): JwtPayload {
+  return {
+    sub,
+    email: 'x@example.test',
+    role: 'cashier',
+    tenant_id: T,
+    session_id: 's1',
+    business_type: null,
+    activity: null,
+    branch_id: branch,
+  };
 }
 
 function viewer(
@@ -63,21 +92,12 @@ function viewer(
   return {
     tenantId: over.tenantId === undefined ? T : over.tenantId,
     userId,
-    user: {
-      sub: userId,
-      email: 'x',
-      role: 'cashier',
-      tenant_id: T,
-      session_id: 's',
-      business_type: null,
-      activity: null,
-      branch_id: over.branch ?? null,
-    },
+    user: jwt(userId, over.branch ?? null),
     isolatedBranchId: over.ctx ?? null,
   };
 }
 
-const order = (over: Record<string, unknown> = {}) => ({
+const order = (over: ViewableOrder = {}): ViewableOrder => ({
   branch_id: B1,
   cashier_id: 'other',
   table_id: null,
@@ -85,7 +105,7 @@ const order = (over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(() => {
-  (resolveUserPermission as jest.Mock).mockReset();
+  permissionMock.mockReset();
   grant([]);
 });
 
@@ -99,9 +119,23 @@ describe('InvoiceViewScopeService — tenant', () => {
       ),
     ).toBe(false);
     expect(await svc.canView(viewer(), null)).toBe(false);
-    expect(await svc.canView({ ...viewer(), userId: undefined }, order())).toBe(
-      false,
-    );
+    expect(
+      await svc.canView(
+        { ...viewer(), userId: '' },
+        order({ cashier_id: 'u1' }),
+      ),
+    ).toBe(false);
+  });
+
+  it('denies a loaded row that belongs to another tenant, whatever the permissions', async () => {
+    grant(['invoice.view.all', 'invoice.view.branch', 'tables.manage']);
+    const { svc } = build({ branch_id: B1 });
+    const foreign = order({ tenant_id: 'tenant-b', cashier_id: 'u1' });
+    expect(await svc.canView(viewer(), foreign)).toBe(false);
+    expect(await svc.canView(viewer(), foreign, 'branch')).toBe(false);
+    expect(
+      await svc.canView(viewer(), order({ tenant_id: T, cashier_id: 'u1' })),
+    ).toBe(true);
   });
 });
 
@@ -196,6 +230,13 @@ describe('InvoiceViewScopeService — orders with no branch', () => {
         'branch',
       ),
     ).toBe(false);
+    expect(
+      await svc.canView(
+        viewer({ branch: B1 }),
+        order({ branch_id: null, cashier_id: 'u1' }),
+        'branch',
+      ),
+    ).toBe(true);
   });
 });
 
@@ -230,7 +271,7 @@ describe('InvoiceViewScopeService — invoice scope inside the branch', () => {
 });
 
 describe('InvoiceViewScopeService — dine-in table exception', () => {
-  const table = (over: Record<string, unknown> = {}) =>
+  const table = (over: ViewableOrder = {}) =>
     order({ table_id: 'tb1', cashier_id: 'cashierA', ...over });
 
   it('cashier B (tables.manage, same branch) sees the table order cashier A opened', async () => {
@@ -264,27 +305,20 @@ describe('InvoiceViewScopeService — dine-in table exception', () => {
 
   it("a central cashier needs an open shift, and only gets the shift's branch", async () => {
     grant(['tables.manage']);
+    const central = viewer({ userId: 'cashierB' });
+    expect(await build({ branch_id: B1 }).svc.canView(central, table())).toBe(
+      true,
+    );
     expect(
       await build({ branch_id: B1 }).svc.canView(
-        viewer({ userId: 'cashierB' }),
-        table(),
-      ),
-    ).toBe(true);
-    expect(
-      await build({ branch_id: B1 }).svc.canView(
-        viewer({ userId: 'cashierB' }),
+        central,
         table({ branch_id: B2 }),
       ),
     ).toBe(false);
-    expect(
-      await build(null).svc.canView(viewer({ userId: 'cashierB' }), table()),
-    ).toBe(false);
-    expect(
-      await build({ branch_id: null }).svc.canView(
-        viewer({ userId: 'cashierB' }),
-        table(),
-      ),
-    ).toBe(false);
+    expect(await build(null).svc.canView(central, table())).toBe(false);
+    expect(await build({ branch_id: null }).svc.canView(central, table())).toBe(
+      false,
+    );
   });
 
   it("a central cashier's open-shift lookup is scoped to the tenant and to themselves", async () => {
@@ -295,6 +329,15 @@ describe('InvoiceViewScopeService — dine-in table exception', () => {
     expect(sb.chain.eq).toHaveBeenCalledWith('tenant_id', T);
     expect(sb.chain.eq).toHaveBeenCalledWith('cashier_id', 'cashierB');
     expect(sb.chain.eq).toHaveBeenCalledWith('status', 'open');
+  });
+
+  it('a restricted user does not need a shift, so no shift lookup is made', async () => {
+    grant(['tables.manage']);
+    const { svc, sb } = build(null);
+    expect(
+      await svc.canView(viewer({ userId: 'cashierB', branch: B1 }), table()),
+    ).toBe(true);
+    expect(sb.from).not.toHaveBeenCalled();
   });
 
   it('an order with no branch never gets the table exception', async () => {
@@ -343,14 +386,33 @@ describe('InvoiceViewScopeService — fails closed', () => {
     );
   });
 
-  it('an unexpected error in the branch check denies', async () => {
-    const { svc } = build();
-    (svc as any).branchAuthorization = {
+  it('an unexpected error in the branch check denies, even for the owner', async () => {
+    const { svc } = build(null, false, {
       authorizeRecordAccess: jest.fn().mockRejectedValue(new Error('boom')),
-    };
+    });
     expect(
       await svc.canView(viewer({ branch: B1 }), order({ cashier_id: 'u1' })),
     ).toBe(false);
+  });
+
+  it('a denied branch check is final: no permission is consulted afterwards', async () => {
+    grant(['invoice.view.all']);
+    const { svc } = build();
+    await svc.canView(viewer({ branch: B1 }), order({ branch_id: B2 }));
+    expect(permissionMock).not.toHaveBeenCalled();
+  });
+
+  it('denials are not logged with order data', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const { svc } = build();
+    await svc.canView(
+      viewer({ branch: B1 }),
+      order({ branch_id: B2, cashier_id: 'secret-cashier' }),
+    );
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 
@@ -363,6 +425,7 @@ describe('InvoiceViewScopeService — kitchen mode (tenant + branch only)', () =
         'branch',
       ),
     ).toBe(true);
+    expect(permissionMock).not.toHaveBeenCalled();
   });
   it('never crosses a branch', async () => {
     grant(['invoice.view.all']);
@@ -383,7 +446,7 @@ describe('InvoiceViewScopeService — kitchen mode (tenant + branch only)', () =
 
 describe('toInvoiceViewer', () => {
   it('only carries the context branch under isolation', () => {
-    const user = { sub: 'u1', branch_id: B1 } as any;
+    const user = jwt('u1', B1);
     expect(
       toInvoiceViewer({ tenantId: T, branchId: B1, isolated: true }, user)
         .isolatedBranchId,

@@ -1,18 +1,22 @@
-import { NotFoundException } from '@nestjs/common';
+import { HttpException, NotFoundException } from '@nestjs/common';
 import { REQUIRE_PERMISSION_KEY } from '../../core/permissions/require-permission.decorator';
 import { BranchAuthorizationService } from '../../core/security/branch-authorization.service';
 import {
+  InvoiceViewer,
   InvoiceViewScopeService,
   toInvoiceViewer,
 } from '../../core/security/invoice-view-scope';
 import { TenantContext } from '../../core/tenant/tenant.context';
+import { JwtPayload } from '../../shared/types/jwt-payload.type';
 import { PrintController } from './print.controller';
 import { PrintService } from './print.service';
+import { resolveUserPermission } from '../../core/permissions/permission-resolution.util';
 
 jest.mock('../../core/permissions/permission-resolution.util', () => ({
   resolveUserPermission: jest.fn(),
 }));
-import { resolveUserPermission } from '../../core/permissions/permission-resolution.util';
+
+const permissionMock = jest.mocked(resolveUserPermission);
 
 const TA = 'tenant-a';
 const TB = 'tenant-b';
@@ -21,13 +25,13 @@ const B2 = 'b2';
 const ID = (n: number) =>
   `aaaaaaaa-0000-0000-0000-${String(n).padStart(12, '0')}`;
 
-type Row = {
+interface Row {
   id: string;
   tenant_id: string;
   branch_id: string | null;
   cashier_id: string;
   table_id: string | null;
-};
+}
 const rows: Row[] = [
   { id: ID(1), tenant_id: TA, branch_id: B1, cashier_id: 'u1', table_id: null }, // u1's invoice, branch 1
   { id: ID(2), tenant_id: TA, branch_id: B1, cashier_id: 'u2', table_id: null }, // colleague's, branch 1
@@ -47,30 +51,44 @@ const rows: Row[] = [
     cashier_id: 'u3',
     table_id: 'tb2',
   }, // table in branch 2
+  {
+    id: ID(7),
+    tenant_id: TA,
+    branch_id: null,
+    cashier_id: 'u2',
+    table_id: null,
+  }, // legacy, no branch
 ];
+
+type ShiftChain = Record<
+  'select' | 'eq' | 'is' | 'order' | 'limit',
+  jest.Mock
+> & { maybeSingle: jest.Mock };
 
 function build(opts: { granted?: string[]; shiftBranch?: string | null } = {}) {
   const granted = opts.granted ?? [];
-  (resolveUserPermission as jest.Mock).mockImplementation(
-    async (_p, _l, _u, key: string) => granted.includes(key),
+  permissionMock.mockImplementation((_p, _l, _u, key: string) =>
+    Promise.resolve(granted.includes(key)),
   );
   const repo = {
     // like the real repository: the tenant filter applies, nothing else
-    getOrder: jest.fn(async (tenantId: string, orderId: string) => {
+    getOrder: jest.fn((tenantId: string, orderId: string) => {
       const r = rows.find((x) => x.id === orderId && x.tenant_id === tenantId);
-      return r
-        ? {
-            ...r,
-            invoice_no: 'INV-1',
-            status: 'completed',
-            subtotal: 10,
-            discount: 0,
-            tax: 1.5,
-            total: 11.5,
-            payment_method: 'cash',
-            created_at: '2026-01-01T10:00:00Z',
-          }
-        : null;
+      return Promise.resolve(
+        r
+          ? {
+              ...r,
+              invoice_no: 'INV-1',
+              status: 'completed',
+              subtotal: 10,
+              discount: 0,
+              tax: 1.5,
+              total: 11.5,
+              payment_method: 'cash',
+              created_at: '2026-01-01T10:00:00Z',
+            }
+          : null,
+      );
     }),
     getTenant: jest.fn().mockResolvedValue({
       id: TA,
@@ -90,14 +108,17 @@ function build(opts: { granted?: string[]; shiftBranch?: string | null } = {}) {
     getCustomer: jest.fn().mockResolvedValue(null),
     getTableName: jest.fn().mockResolvedValue(null),
   };
-  const chain: any = {};
-  for (const m of ['select', 'eq', 'is', 'order', 'limit'])
+  const chain = {} as ShiftChain;
+  for (const m of ['select', 'eq', 'is', 'order', 'limit'] as const) {
     chain[m] = jest.fn(() => chain);
-  chain.maybeSingle = jest.fn(async () => ({
-    data:
-      opts.shiftBranch === undefined ? null : { branch_id: opts.shiftBranch },
-    error: null,
-  }));
+  }
+  chain.maybeSingle = jest.fn(() =>
+    Promise.resolve({
+      data:
+        opts.shiftBranch === undefined ? null : { branch_id: opts.shiftBranch },
+      error: null,
+    }),
+  );
   const scope = new InvoiceViewScopeService(
     {} as never,
     new BranchAuthorizationService({} as never),
@@ -112,17 +133,16 @@ function build(opts: { granted?: string[]; shiftBranch?: string | null } = {}) {
   return { svc, repo };
 }
 
-const user = (sub: string, branch: string | null = null) =>
-  ({
-    sub,
-    email: 'e',
-    role: 'cashier',
-    tenant_id: TA,
-    session_id: 's',
-    business_type: null,
-    activity: null,
-    branch_id: branch,
-  }) as any;
+const user = (sub: string, branch: string | null = null): JwtPayload => ({
+  sub,
+  email: 'e@example.test',
+  role: 'cashier',
+  tenant_id: TA,
+  session_id: 's',
+  business_type: null,
+  activity: null,
+  branch_id: branch,
+});
 const viewer = (
   sub: string,
   branch: string | null,
@@ -133,6 +153,17 @@ const viewer = (
     new TenantContext(tenantId, isolated ? branch : null, isolated),
     user(sub, branch),
   );
+
+/** The error a call rejects with (fails the test if it resolves or throws something else). */
+async function rejection(p: Promise<unknown>): Promise<HttpException> {
+  try {
+    await p;
+  } catch (e) {
+    if (e instanceof HttpException) return e;
+    throw e;
+  }
+  throw new Error('expected the call to be rejected');
+}
 
 describe('print isolation — invoices', () => {
   it('a cashier prints their own invoice (sale -> receipt -> reprint)', async () => {
@@ -150,17 +181,31 @@ describe('print isolation — invoices', () => {
 
   it("a cashier cannot print a colleague's invoice, and it looks exactly like a missing one", async () => {
     const { svc } = build();
-    const denied = await svc
-      .getInvoicePayload(TA, ID(2), { viewer: viewer('u1', B1) })
-      .catch((e) => e);
-    const missing = await svc
-      .getInvoicePayload(TA, ID(99), { viewer: viewer('u1', B1) })
-      .catch((e) => e);
+    const denied = await rejection(
+      svc.getInvoicePayload(TA, ID(2), { viewer: viewer('u1', B1) }),
+    );
+    const missing = await rejection(
+      svc.getInvoicePayload(TA, ID(99), { viewer: viewer('u1', B1) }),
+    );
     expect(denied).toBeInstanceOf(NotFoundException);
     expect(missing).toBeInstanceOf(NotFoundException);
     expect(denied.getStatus()).toBe(missing.getStatus());
     expect(denied.message).toBe(missing.message);
     expect(denied.getResponse()).toEqual(missing.getResponse());
+  });
+
+  it('a denied request reads nothing beyond the order row and returns none of its data', async () => {
+    const { svc, repo } = build();
+    const denied = await rejection(
+      svc.getInvoicePayload(TA, ID(2), { viewer: viewer('u1', B1) }),
+    );
+    expect(JSON.stringify(denied.getResponse())).not.toMatch(
+      /INV-1|u2|11\.5|cash/,
+    );
+    expect(repo.getBranch).not.toHaveBeenCalled();
+    expect(repo.getOrderItems).not.toHaveBeenCalled();
+    expect(repo.getCashierName).not.toHaveBeenCalled();
+    expect(repo.getCustomer).not.toHaveBeenCalled();
   });
 
   it("another tenant's invoice is never printed", async () => {
@@ -196,6 +241,19 @@ describe('print isolation — invoices', () => {
     ).resolves.toBeDefined();
     await expect(
       svc.getInvoicePayload(TA, ID(3), { viewer: viewer('o1', null) }),
+    ).resolves.toBeDefined();
+  });
+
+  it('a legacy order without a branch: only its owner among restricted users', async () => {
+    const { svc } = build({ granted: ['invoice.view.all'] });
+    await expect(
+      svc.getInvoicePayload(TA, ID(7), { viewer: viewer('u1', B1) }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    await expect(
+      svc.getInvoicePayload(TA, ID(7), { viewer: viewer('u2', B1) }),
+    ).resolves.toBeDefined();
+    await expect(
+      svc.getInvoicePayload(TA, ID(7), { viewer: viewer('o1', null) }),
     ).resolves.toBeDefined();
   });
 
@@ -256,19 +314,28 @@ describe('print isolation — kitchen tickets', () => {
 
   it('never another branch or another tenant, and the same 404 as a missing order', async () => {
     const { svc } = build({ granted: ['invoice.view.all'] });
-    const otherBranch = await svc
-      .getKitchenPayload(TA, ID(3), { viewer: viewer('kitchen1', B1) })
-      .catch((e) => e);
-    const otherTenant = await svc
-      .getKitchenPayload(TA, ID(4), { viewer: viewer('kitchen1', B1) })
-      .catch((e) => e);
-    const missing = await svc
-      .getKitchenPayload(TA, ID(99), { viewer: viewer('kitchen1', B1) })
-      .catch((e) => e);
+    const otherBranch = await rejection(
+      svc.getKitchenPayload(TA, ID(3), { viewer: viewer('kitchen1', B1) }),
+    );
+    const otherTenant = await rejection(
+      svc.getKitchenPayload(TA, ID(4), { viewer: viewer('kitchen1', B1) }),
+    );
+    const missing = await rejection(
+      svc.getKitchenPayload(TA, ID(99), { viewer: viewer('kitchen1', B1) }),
+    );
     for (const e of [otherBranch, otherTenant]) {
       expect(e).toBeInstanceOf(NotFoundException);
       expect(e.getResponse()).toEqual(missing.getResponse());
     }
+  });
+
+  it('a denied kitchen request reads nothing else', async () => {
+    const { svc, repo } = build();
+    await rejection(
+      svc.getKitchenPayload(TA, ID(3), { viewer: viewer('kitchen1', B1) }),
+    );
+    expect(repo.getBranch).not.toHaveBeenCalled();
+    expect(repo.getOrderItems).not.toHaveBeenCalled();
   });
 
   it('under branch isolation the context branch binds a central user too', async () => {
@@ -285,7 +352,7 @@ describe('print isolation — kitchen tickets', () => {
 describe('print isolation — failures narrow access', () => {
   it('a failing permission store leaves a user with their own invoices only', async () => {
     const { svc } = build();
-    (resolveUserPermission as jest.Mock).mockRejectedValue(new Error('down'));
+    permissionMock.mockRejectedValue(new Error('down'));
     await expect(
       svc.getInvoicePayload(TA, ID(1), { viewer: viewer('u1', B1) }),
     ).resolves.toBeDefined();
@@ -300,10 +367,12 @@ describe('print isolation — failures narrow access', () => {
 
 describe('PrintController wiring', () => {
   it('both routes still require invoice.view', () => {
-    const proto = PrintController.prototype as any;
+    const proto = PrintController.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.invoice)).toBe(
       'invoice.view',
     );
+    // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.kitchen)).toBe(
       'invoice.view',
     );
@@ -319,21 +388,23 @@ describe('PrintController wiring', () => {
     const u = user('u1', B1);
     await ctl.invoice(tenant, u, ID(1), '20');
     await ctl.kitchen(tenant, u, ID(1), 'true');
-    expect(service.getInvoicePayload).toHaveBeenCalledWith(
-      TA,
-      ID(1),
-      expect.objectContaining({
-        tendered: 20,
-        viewer: expect.objectContaining({ userId: 'u1', isolatedBranchId: B1 }),
-      }),
-    );
-    expect(service.getKitchenPayload).toHaveBeenCalledWith(
-      TA,
-      ID(1),
-      expect.objectContaining({
-        all: true,
-        viewer: expect.objectContaining({ userId: 'u1', tenantId: TA }),
-      }),
-    );
+    type Call = [
+      string,
+      string,
+      { tendered?: number; all?: boolean; viewer: InvoiceViewer },
+    ];
+    const [invTenant, invOrder, invOpts] = service.getInvoicePayload.mock
+      .calls[0] as Call;
+    const [kTenant, kOrder, kOpts] = service.getKitchenPayload.mock
+      .calls[0] as Call;
+    expect([invTenant, invOrder, invOpts.tendered]).toEqual([TA, ID(1), 20]);
+    expect(invOpts.viewer).toMatchObject({
+      userId: 'u1',
+      tenantId: TA,
+      isolatedBranchId: B1,
+    });
+    expect(invOpts.viewer.user.branch_id).toBe(B1);
+    expect([kTenant, kOrder, kOpts.all]).toEqual([TA, ID(1), true]);
+    expect(kOpts.viewer).toMatchObject({ userId: 'u1', tenantId: TA });
   });
 });

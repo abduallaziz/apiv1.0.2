@@ -20,6 +20,8 @@ export interface InvoiceViewer {
 
 /** The order columns the visibility decision needs. */
 export interface ViewableOrder {
+  /** When the loaded row carries it, it must be the viewer's tenant (defense in depth: repositories already filter by tenant). */
+  tenant_id?: string | null;
   branch_id?: string | null;
   cashier_id?: string | null;
   table_id?: string | null;
@@ -94,6 +96,8 @@ export class InvoiceViewScopeService {
     mode: InvoiceViewMode,
   ): Promise<boolean> {
     if (!order || !viewer?.tenantId || !viewer.userId) return false;
+    if (order.tenant_id != null && order.tenant_id !== viewer.tenantId)
+      return false;
 
     const userBranch = viewer.user?.branch_id ?? null;
     const contextBranch = viewer.isolatedBranchId;
