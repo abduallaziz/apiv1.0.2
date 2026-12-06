@@ -30,6 +30,12 @@ import {
 import { I18nService } from '../../core/i18n/i18n.service';
 import { safeTimezone } from '../../shared/time/tenant-time.util';
 
+/** Who is reading a shift: their id and whether they hold `shift.view.branch` (any shift within their scope). */
+export interface ShiftViewer {
+  userId: string;
+  canViewBranch: boolean;
+}
+
 @Injectable()
 export class ShiftsService {
   constructor(
@@ -338,8 +344,10 @@ export class ShiftsService {
     shiftId: string,
     tenant: TenantContext,
     lang: ReportLang,
+    viewer: ShiftViewer,
+    branchId?: string,
   ): Promise<{ buffer: Buffer; fileName: string }> {
-    const report = await this.getShiftReport(shiftId, tenant);
+    const report = await this.getShiftReport(shiftId, tenant, viewer, branchId);
     const meta = await this.repo.getTenantMeta(tenant.tenantId);
     const html = buildShiftReportHtml(
       report,
@@ -359,9 +367,13 @@ export class ShiftsService {
   // returns its stored immutable snapshot; one closed before it has none,
   // so a report is built now from its data (marked legacy: only the cash
   // count was ever recorded).
-  async getShiftReport(shiftId: string, tenant: TenantContext) {
-    const shift = await this.repo.findById(shiftId, tenant.tenantId, this.isolatedBranch(tenant));
-    if (!shift) throw new NotFoundException('Shift not found');
+  async getShiftReport(
+    shiftId: string,
+    tenant: TenantContext,
+    viewer: ShiftViewer,
+    branchId?: string,
+  ) {
+    const shift = await this.viewableShift(shiftId, tenant, viewer, branchId);
     if (shift.status !== 'closed') {
       throw new BadRequestException(
         'The report is available after the register is closed',
@@ -433,6 +445,34 @@ export class ShiftsService {
     );
   }
 
+  /** The signed-in user's own shifts, newest first. Never includes anyone else's. */
+  async findMine(tenant: TenantContext, actorId: string, branchId?: string, limit = 50) {
+    const n = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 100) : 50;
+    return this.repo.findByCashier(actorId, tenant.tenantId, this.isolatedBranch(tenant) ?? branchId, n);
+  }
+
+  /**
+   * One shift the viewer is allowed to read, else 404 (never 403: a refusal must not reveal that the shift exists).
+   * Tenant is always enforced; the branch is enforced under branch isolation or when the caller's scope is a branch.
+   * Without `shift.view.branch` only the viewer's own shift is readable.
+   */
+  private async viewableShift(
+    shiftId: string,
+    tenant: TenantContext,
+    viewer: ShiftViewer,
+    branchId?: string,
+  ) {
+    const shift = await this.repo.findById(
+      shiftId,
+      tenant.tenantId,
+      this.isolatedBranch(tenant) ?? branchId,
+    );
+    if (!shift || (!viewer.canViewBranch && shift.cashier_id !== viewer.userId)) {
+      throw new NotFoundException('Shift not found');
+    }
+    return shift;
+  }
+
   async getCurrentShift(
     tenant: TenantContext,
     actorId: string,
@@ -484,9 +524,13 @@ export class ShiftsService {
     }
   }
 
-  async getShiftSummary(shiftId: string, tenant: TenantContext) {
-    const shift = await this.repo.findById(shiftId, tenant.tenantId, this.isolatedBranch(tenant));
-    if (!shift) throw new NotFoundException('Shift not found');
+  async getShiftSummary(
+    shiftId: string,
+    tenant: TenantContext,
+    viewer: ShiftViewer,
+    branchId?: string,
+  ) {
+    const shift = await this.viewableShift(shiftId, tenant, viewer, branchId);
 
     const invoices = await this.repo.getShiftInvoices(shiftId, tenant.tenantId);
     const expenses = await this.repo.getShiftExpenses(shiftId, tenant.tenantId);
