@@ -2,12 +2,15 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { MrpRepository } from './repositories/mrp.repository';
 import { ProductionOrdersService } from './production-orders.service';
 import { PurchaseRequestsService } from '../purchasing/purchase-requests.service';
 import { PermissionsService } from '../../core/permissions/permissions.service';
+import { resolveUserPermission } from '../../core/permissions/permission-resolution.util';
+import { JwtPayload } from '../../shared/types/jwt-payload.type';
 
 // Two-permission conversion model (approved design, migration 13.17 Phase B):
 // every MRP endpoint requires 'manufacturing.plan' (enforced by the
@@ -18,6 +21,8 @@ import { PermissionsService } from '../../core/permissions/permissions.service';
 // 'manufacturing.manage'.
 @Injectable()
 export class MrpService {
+  private readonly logger = new Logger(MrpService.name);
+
   constructor(
     private readonly mrpRepo: MrpRepository,
     private readonly productionOrdersService: ProductionOrdersService,
@@ -62,12 +67,8 @@ export class MrpService {
     return this.mrpRepo.updateStatus(id, tenantId, 'cancelled');
   }
 
-  async convert(
-    id: string,
-    tenantId: string,
-    userRole: string,
-    requestedBy: string,
-  ) {
+  async convert(id: string, tenantId: string, user: JwtPayload) {
+    const requestedBy = user.sub;
     const order = await this.findById(id, tenantId);
     if (order.status !== 'approved') {
       throw new BadRequestException(
@@ -76,10 +77,11 @@ export class MrpService {
     }
 
     if (order.order_type === 'purchase') {
-      const allowed = await this.permissionsService.hasPermission(
-        userRole,
+      const allowed = await resolveUserPermission(
+        this.permissionsService,
+        this.logger,
+        user,
         'purchasing.manage',
-        tenantId,
       );
       if (!allowed)
         throw new ForbiddenException('Permission denied: purchasing.manage');
@@ -106,10 +108,11 @@ export class MrpService {
     }
 
     // production
-    const allowed = await this.permissionsService.hasPermission(
-      userRole,
+    const allowed = await resolveUserPermission(
+      this.permissionsService,
+      this.logger,
+      user,
       'manufacturing.manage',
-      tenantId,
     );
     if (!allowed)
       throw new ForbiddenException('Permission denied: manufacturing.manage');

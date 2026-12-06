@@ -35,7 +35,7 @@ function makeService(items: Record<string, ItemRow>) {
       return b;
     },
   };
-  const permissions = { hasPermissionForUser: jest.fn() };
+  const permissions = { hasPermissionForEnforcedMode: jest.fn() };
   const roles = { resolveEffectiveRole: jest.fn() };
   const service = new PriceResolutionService(
     supabase as never,
@@ -64,7 +64,7 @@ describe('PriceResolutionService — open-price items', () => {
     const { service, permissions, roles } = makeService({ 'open-1': OPEN });
     const r = await service.resolvePrice({ ...BASE, requestedUnitPrice: 60 });
     expect(r).toEqual({ kind: 'no_override', officialUnitPrice: 60 });
-    expect(permissions.hasPermissionForUser).not.toHaveBeenCalled();
+    expect(permissions.hasPermissionForEnforcedMode).not.toHaveBeenCalled();
     expect(roles.resolveEffectiveRole).not.toHaveBeenCalled();
   });
 

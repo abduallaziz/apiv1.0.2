@@ -48,7 +48,7 @@ function build(opts: {
     }),
   };
   const permissions = {
-    getEffectiveKeysForUser: jest.fn(() =>
+    getEnforcedKeysForUser: jest.fn(() =>
       opts.effective instanceof Error
         ? Promise.reject(opts.effective)
         : Promise.resolve(opts.effective ?? []),
@@ -73,7 +73,7 @@ describe('AuthService.me — custom role permissions', () => {
     });
     const me = await service.me('user-1');
     expect(me.permissions.sort()).toEqual(['expenses.manage', 'expenses.view']);
-    expect(permissions.getEffectiveKeysForUser).toHaveBeenCalledWith(
+    expect(permissions.getEnforcedKeysForUser).toHaveBeenCalledWith(
       'user-1',
       'tenant-a',
       'none',

@@ -1,6 +1,7 @@
 import { Injectable, Inject } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { SUPABASE_CLIENT } from '../../shared/supabase/supabase.module';
+import { enforceHybridPermissions } from './permission-enforcement.flag';
 import { RedisCacheService } from '../cache/redis-cache.service';
 
 // S5 Stage B — tenant-aware permission resolution.
@@ -88,16 +89,45 @@ export class PermissionsService {
     await this.cache.del(userCacheKey(userId, tenantId));
   }
 
+  // The ONE role-set rule used by enforcement (hasPermissionForUser) and by
+  // GET /auth/me (getEffectiveKeysForUser), so the app never shows a different
+  // set than the API decides on:
+  //   roles = primary role (users.role) UNION roles held via user_roles, no dupes.
+  // When the caller already knows the primary role (JWT / users row) it passes
+  // it and no extra query runs. When it does not, users.role is read only if
+  // the user holds no user_roles rows at all - accounts that predate the
+  // user_roles table must keep their primary role instead of resolving to
+  // "no roles, no permissions".
+  private async resolveRoleSet(
+    userId: string,
+    primaryRole?: string | null,
+  ): Promise<string[]> {
+    const held = await this.fetchUserRoleNames(userId);
+    let primary = primaryRole ?? null;
+    if (!primary && held.length === 0) {
+      const { data } = await this.supabase
+        .from('users')
+        .select('role')
+        .eq('id', userId)
+        .is('deleted_at', null)
+        .maybeSingle();
+      primary = (data as { role?: string } | null)?.role ?? null;
+    }
+    return Array.from(new Set([...(primary ? [primary] : []), ...held]));
+  }
+
   // Phase 2 of the multi-role migration — union of every role a user holds
-  // via user_roles, replacing the single-role assumption hasPermission()
-  // above still makes. hasPermission() itself is untouched; this is a fully
-  // separate entry point existing guards do not call yet.
+  // via user_roles plus the primary role (see resolveRoleSet), replacing the
+  // single-role assumption hasPermission() above still makes. hasPermission()
+  // itself is untouched. primaryRole is optional so existing callers keep
+  // working; PermissionGuard passes the JWT role to avoid the extra lookup.
   async hasPermissionForUser(
     userId: string,
     permissionKey: string,
     tenantId?: string | null,
+    primaryRole?: string | null,
   ): Promise<boolean> {
-    const roles = await this.fetchUserRoleNames(userId);
+    const roles = await this.resolveRoleSet(userId, primaryRole);
 
     // Same force-true rule hasPermission() applies to 'owner' — if any role
     // held by this user is 'owner', every permission resolves true,
@@ -109,19 +139,17 @@ export class PermissionsService {
   }
 
   // Effective key list for ONE user, for clients that display/cache a user's
-  // permissions (GET /auth/me); enforcement still goes through the guards.
-  // Roles considered: the primary role plus every role held via user_roles
-  // (custom roles included). Grants are unioned across those roles and the
-  // per-user overrides are merged on top in the same pass (getGrantedSetForUser),
-  // so a DENY removes a key whichever role granted it. Owner is forced to every
-  // key and never affected by overrides, same as hasPermissionForUser.
+  // permissions (GET /auth/me). Same role set and same merge as
+  // hasPermissionForUser: grants unioned across roles, tenant overrides then
+  // per-user overrides applied in getGrantedSetForUser, so a DENY removes a
+  // key whichever role granted it. Owner is forced to every key and never
+  // affected by overrides.
   async getEffectiveKeysForUser(
     userId: string,
     tenantId: string | null | undefined,
     primaryRole: string,
   ): Promise<string[]> {
-    const held = await this.fetchUserRoleNames(userId);
-    const roles = Array.from(new Set([primaryRole, ...held]));
+    const roles = await this.resolveRoleSet(userId, primaryRole);
     if (roles.includes('owner')) {
       const all = await this.resolveGrantedKeys('owner', tenantId);
       // fetchAllTenantPermissionKeys swallows read errors into []; an owner
@@ -132,6 +160,63 @@ export class PermissionsService {
     }
     const granted = await this.getGrantedSetForUser(userId, roles, tenantId);
     return Array.from(granted);
+  }
+
+  // Permission check for callers that have a user id but no JWT (services such
+  // as price override), decided the way the guard decides: hybrid when
+  // ENFORCE_HYBRID_PERMISSIONS=true, otherwise the legacy single-role check on
+  // the primary role. Fails closed: an unknown user or an unreadable role is
+  // "not granted", never a fallback to a broader set.
+  async hasPermissionForEnforcedMode(
+    userId: string,
+    permissionKey: string,
+    tenantId?: string | null,
+    primaryRole?: string | null,
+  ): Promise<boolean> {
+    if (enforceHybridPermissions()) {
+      return this.hasPermissionForUser(
+        userId,
+        permissionKey,
+        tenantId,
+        primaryRole,
+      );
+    }
+    let role = primaryRole ?? null;
+    if (!role) {
+      const { data, error } = await this.supabase
+        .from('users')
+        .select('role')
+        .eq('id', userId)
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (error) return false;
+      role = (data as { role?: string } | null)?.role ?? null;
+    }
+    if (!role) return false;
+    return this.hasPermission(role, permissionKey, tenantId);
+  }
+
+  // What /auth/me must show: exactly the set the guard enforces right now.
+  //  - ENFORCE_HYBRID_PERMISSIONS=true: the hybrid set (getEffectiveKeysForUser).
+  //  - otherwise (default): the legacy set the guard actually uses - the primary
+  //    role's grants with that role's tenant overrides, nothing else. Custom
+  //    roles and per-user overrides are NOT enforced in legacy, so they are not
+  //    shown either; the app never offers an action the API would refuse.
+  // DENY stays absolute in both: tenant-override denials in legacy, tenant and
+  // per-user denials in hybrid. Owner is all keys in both; an owner list that
+  // comes back empty is a failed read and throws (caller falls back).
+  async getEnforcedKeysForUser(
+    userId: string,
+    tenantId: string | null | undefined,
+    primaryRole: string,
+  ): Promise<string[]> {
+    if (enforceHybridPermissions()) {
+      return this.getEffectiveKeysForUser(userId, tenantId, primaryRole);
+    }
+    const keys = await this.getRolePermissions(primaryRole, tenantId);
+    if (primaryRole === 'owner' && keys.length === 0)
+      throw new Error('owner permission keys unavailable');
+    return keys;
   }
 
   // Phase B of the Hybrid RBAC+ABAC model — merges per-user

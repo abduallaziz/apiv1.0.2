@@ -5,9 +5,10 @@ import { SUPABASE_CLIENT } from '../../shared/supabase/supabase.module';
 // D01-M5 — Effective Role resolution for the Pricing Override domain only.
 // Deliberately isolated from PermissionsService: this answers "which single
 // Role represents this user for D01 Policy Resolution", not "what is this
-// user allowed to do". Reads user_roles/roles directly — never
-// users.role, JWT roles, or user_permissions_override (those answer a
-// different question and must stay untouched by this resolver).
+// user allowed to do". Reads user_roles/roles directly - never
+// JWT roles, or user_permissions_override (those answer a different question
+// and must stay untouched by this resolver). users.role is read ONLY as the
+// fallback for legacy accounts that hold no user_roles rows at all.
 //
 // superadmin is platform-level and structurally excluded from D01 (see
 // migration 190's fn_guard_price_override_policies_role, which rejects it
@@ -49,9 +50,20 @@ export class EffectiveRoleResolver {
       )
       .eq('user_id', userId);
 
+    // A failed read is NOT "no rows": it resolves to null (fail closed).
     if (error || !data) return null;
 
-    const eligible = (data as unknown as UserRoleRow[])
+    let rows = data as unknown as UserRoleRow[];
+    if (rows.length === 0) {
+      // Accounts that predate user_roles have no rows at all: fall back to the
+      // primary role in users.role (a system role). Only when the user truly
+      // holds no rows - never merged with rows, so multi-role rules are unchanged.
+      const legacy = await this.legacyPrimaryRow(userId);
+      if (!legacy) return null;
+      rows = [legacy];
+    }
+
+    const eligible = rows
       .filter((row) => row.role !== null)
       .filter(
         (row) =>
@@ -79,6 +91,32 @@ export class EffectiveRoleResolver {
 
     // primaryCandidates.length === 0 or > 1 — unresolved tie, fail closed.
     return null;
+  }
+
+  // users.role -> its system role row (tenant_id IS NULL), as the primary role.
+  // Any failed read or missing row -> null (fail closed).
+  private async legacyPrimaryRow(userId: string): Promise<UserRoleRow | null> {
+    const { data: user, error: userErr } = await this.supabase
+      .from('users')
+      .select('role')
+      .eq('id', userId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    const roleName = (user as { role?: string } | null)?.role;
+    if (userErr || !roleName) return null;
+
+    const { data: role, error: roleErr } = await this.supabase
+      .from('roles')
+      .select('id, name, priority, is_hierarchy_participant')
+      .eq('name', roleName)
+      .is('tenant_id', null)
+      .maybeSingle();
+    if (roleErr || !role) return null;
+
+    return {
+      is_primary: true,
+      role: role as unknown as NonNullable<UserRoleRow['role']>,
+    };
   }
 }
 

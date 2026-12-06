@@ -94,7 +94,7 @@ function buildFakeSupabase(fixtures: {
 }
 
 function buildFakePermissionsService(granted: boolean) {
-  return { hasPermissionForUser: jest.fn().mockResolvedValue(granted) };
+  return { hasPermissionForEnforcedMode: jest.fn().mockResolvedValue(granted) };
 }
 
 function buildFakeEffectiveRoleResolver(role: EffectiveRole | null) {
@@ -168,7 +168,7 @@ describe('PriceResolutionService.resolvePrice', () => {
         requestedUnitPrice: 100,
       });
       expect(result).toEqual({ kind: 'no_override', officialUnitPrice: 100 });
-      expect(permissions.hasPermissionForUser).not.toHaveBeenCalled();
+      expect(permissions.hasPermissionForEnforcedMode).not.toHaveBeenCalled();
       expect(roleResolver.resolveEffectiveRole).not.toHaveBeenCalled();
     });
   });
@@ -183,7 +183,7 @@ describe('PriceResolutionService.resolvePrice', () => {
         requestedUnitPrice: 0,
       });
       expect(result).toEqual({ kind: 'no_override', officialUnitPrice: 0 });
-      expect(permissions.hasPermissionForUser).not.toHaveBeenCalled();
+      expect(permissions.hasPermissionForEnforcedMode).not.toHaveBeenCalled();
     });
 
     it('official=0, requested>0 -> rejected, short-circuits before role/permission/policy', async () => {
@@ -200,7 +200,7 @@ describe('PriceResolutionService.resolvePrice', () => {
         requestedUnitPrice: 10,
         reasonCode: 'official_price_zero_increase_not_supported',
       });
-      expect(permissions.hasPermissionForUser).not.toHaveBeenCalled();
+      expect(permissions.hasPermissionForEnforcedMode).not.toHaveBeenCalled();
       expect(roleResolver.resolveEffectiveRole).not.toHaveBeenCalled();
     });
   });
@@ -596,7 +596,7 @@ describe('PriceResolutionService.resolvePrice', () => {
         kind: 'rejected',
         reasonCode: 'no_effective_role',
       });
-      expect(permissions.hasPermissionForUser).not.toHaveBeenCalled();
+      expect(permissions.hasPermissionForEnforcedMode).not.toHaveBeenCalled();
     });
   });
 

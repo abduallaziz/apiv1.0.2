@@ -107,6 +107,7 @@ describe('ActionExecutorService', () => {
       'user-1',
       'inventory.fulfill',
       'tenant-1',
+      'manager',
     );
   });
 

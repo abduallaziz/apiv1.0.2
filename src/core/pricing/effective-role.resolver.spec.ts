@@ -14,7 +14,18 @@ interface UserRoleFixture {
 
 // Minimal fake Supabase client — only fixtures the single query
 // resolveEffectiveRole() makes: user_roles JOIN roles.
-function buildFakeSupabase(userRoles: Record<string, UserRoleFixture[]>) {
+interface FakeOpts {
+  users?: Record<string, { role: string }>; // userId -> users row
+  systemRoles?: RoleFixture[]; // roles with tenant_id NULL
+  failUserRoles?: boolean;
+  failUsers?: boolean;
+  failRoles?: boolean;
+}
+
+function buildFakeSupabase(
+  userRoles: Record<string, UserRoleFixture[]>,
+  opts: FakeOpts = {},
+) {
   return {
     from(table: string) {
       const builder: any = {
@@ -26,8 +37,30 @@ function buildFakeSupabase(userRoles: Record<string, UserRoleFixture[]>) {
           builder._eqs[col] = val;
           return builder;
         },
+        is() {
+          return builder;
+        },
+        async maybeSingle() {
+          if (table === 'users') {
+            if (opts.failUsers)
+              return { data: null, error: new Error('users down') };
+            const row = opts.users?.[builder._eqs['id'] as string];
+            return { data: row ?? null, error: null };
+          }
+          if (table === 'roles') {
+            if (opts.failRoles)
+              return { data: null, error: new Error('roles down') };
+            const r = (opts.systemRoles ?? []).find(
+              (x) => x.name === builder._eqs['name'],
+            );
+            return { data: r ?? null, error: null };
+          }
+          throw new Error(`unfixtured maybeSingle on ${table}`);
+        },
         then(resolve: (v: unknown) => unknown) {
           if (table === 'user_roles') {
+            if (opts.failUserRoles)
+              return resolve({ data: null, error: new Error('db down') });
             const userId = builder._eqs['user_id'] as string;
             const rows = userRoles[userId] ?? [];
             return resolve({ data: rows, error: null });
@@ -77,8 +110,9 @@ const ROLES = {
 
 function makeResolver(
   userRoles: Record<string, UserRoleFixture[]>,
+  opts: FakeOpts = {},
 ): EffectiveRoleResolver {
-  return new EffectiveRoleResolver(buildFakeSupabase(userRoles) as any);
+  return new EffectiveRoleResolver(buildFakeSupabase(userRoles, opts) as any);
 }
 
 describe('EffectiveRoleResolver.resolveEffectiveRole', () => {
@@ -275,5 +309,101 @@ describe('EffectiveRoleResolver.resolveEffectiveRole', () => {
   it('no eligible roles at all -> null', async () => {
     const resolver = makeResolver({ u1: [] });
     expect(await resolver.resolveEffectiveRole('u1')).toBeNull();
+  });
+
+  describe('legacy accounts with no user_roles rows (fallback to users.role)', () => {
+    const systemRoles = [
+      ROLES.owner,
+      ROLES.manager,
+      ROLES.cashier,
+      ROLES.none,
+      ROLES.superadmin,
+    ];
+    const legacy = (role: string, extra: FakeOpts = {}) =>
+      makeResolver(
+        { u1: [] },
+        { users: { u1: { role } }, systemRoles, ...extra },
+      );
+
+    it('owner', async () => {
+      expect((await legacy('owner').resolveEffectiveRole('u1'))?.roleName).toBe(
+        'owner',
+      );
+    });
+
+    it('cashier', async () => {
+      const r = await legacy('cashier').resolveEffectiveRole('u1');
+      expect(r).toEqual({
+        roleId: 'r-cashier',
+        roleName: 'cashier',
+        priority: 50,
+      });
+    });
+
+    it('none resolves to the none role (priority 0, no policy power)', async () => {
+      expect((await legacy('none').resolveEffectiveRole('u1'))?.roleName).toBe(
+        'none',
+      );
+    });
+
+    it('superadmin stays excluded from D01', async () => {
+      expect(await legacy('superadmin').resolveEffectiveRole('u1')).toBeNull();
+    });
+
+    it('unknown role name -> null', async () => {
+      expect(await legacy('ghost_role').resolveEffectiveRole('u1')).toBeNull();
+    });
+
+    it('no users row (deleted/unknown user) -> null', async () => {
+      const r = makeResolver({ u1: [] }, { users: {}, systemRoles });
+      expect(await r.resolveEffectiveRole('u1')).toBeNull();
+    });
+
+    it('failed users read is not treated as a role -> null', async () => {
+      expect(
+        await legacy('owner', { failUsers: true }).resolveEffectiveRole('u1'),
+      ).toBeNull();
+    });
+
+    it('failed roles read -> null', async () => {
+      expect(
+        await legacy('owner', { failRoles: true }).resolveEffectiveRole('u1'),
+      ).toBeNull();
+    });
+  });
+
+  describe('fallback never overrides real user_roles rows', () => {
+    it('failed user_roles query is NOT treated as "no rows" (no fallback)', async () => {
+      const r = makeResolver(
+        { u1: [] },
+        {
+          failUserRoles: true,
+          users: { u1: { role: 'owner' } },
+          systemRoles: [ROLES.owner],
+        },
+      );
+      expect(await r.resolveEffectiveRole('u1')).toBeNull();
+    });
+
+    it('user with rows ignores users.role entirely', async () => {
+      const r = makeResolver(
+        { u1: [{ is_primary: true, role: ROLES.cashier }] },
+        { users: { u1: { role: 'owner' } }, systemRoles: [ROLES.owner] },
+      );
+      expect((await r.resolveEffectiveRole('u1'))?.roleName).toBe('cashier');
+    });
+
+    it('custom + multiple roles keep the priority/primary rules', async () => {
+      const r = makeResolver(
+        {
+          u1: [
+            { is_primary: true, role: ROLES.cashier },
+            { is_primary: false, role: ROLES.customParticipant },
+          ],
+        },
+        { users: { u1: { role: 'cashier' } }, systemRoles: [ROLES.cashier] },
+      );
+      expect((await r.resolveEffectiveRole('u1'))?.roleName).toBe('custom_80');
+    });
   });
 });
