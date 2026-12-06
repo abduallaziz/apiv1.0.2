@@ -108,6 +108,32 @@ export class PermissionsService {
     return granted.has(permissionKey);
   }
 
+  // Effective key list for ONE user, for clients that display/cache a user's
+  // permissions (GET /auth/me); enforcement still goes through the guards.
+  // Roles considered: the primary role plus every role held via user_roles
+  // (custom roles included). Grants are unioned across those roles and the
+  // per-user overrides are merged on top in the same pass (getGrantedSetForUser),
+  // so a DENY removes a key whichever role granted it. Owner is forced to every
+  // key and never affected by overrides, same as hasPermissionForUser.
+  async getEffectiveKeysForUser(
+    userId: string,
+    tenantId: string | null | undefined,
+    primaryRole: string,
+  ): Promise<string[]> {
+    const held = await this.fetchUserRoleNames(userId);
+    const roles = Array.from(new Set([primaryRole, ...held]));
+    if (roles.includes('owner')) {
+      const all = await this.resolveGrantedKeys('owner', tenantId);
+      // fetchAllTenantPermissionKeys swallows read errors into []; an owner
+      // with no keys is a failed read, not a real state. Throw so /auth/me
+      // falls back to the owner's role_permissions keys instead of showing none.
+      if (all.length === 0) throw new Error('owner permission keys unavailable');
+      return all;
+    }
+    const granted = await this.getGrantedSetForUser(userId, roles, tenantId);
+    return Array.from(granted);
+  }
+
   // Phase B of the Hybrid RBAC+ABAC model — merges per-user
   // GRANT/DENY overrides on top of the role-based union, the same way
   // resolveGrantedKeys() already merges tenant_role_permissions on top of

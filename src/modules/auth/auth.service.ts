@@ -17,6 +17,7 @@ import { AccountingBootstrapService } from './accounting-bootstrap.service';
 import { ensureBranchWarehouse } from '../branches/branch-warehouse.util';
 import { AuditService } from '../../core/audit/audit.service';
 import { BranchValidatorService } from '../../core/security/branch-validator.service';
+import { PermissionsService } from '../../core/permissions/permissions.service';
 import { LoginDto } from './dto/login.dto';
 import { RefreshDto } from './dto/refresh.dto';
 import { RevokeSessionDto } from './dto/revoke-session.dto';
@@ -177,6 +178,7 @@ export class AuthService {
     private readonly config: ConfigService,
     private readonly auditService: AuditService,
     private readonly branchValidator: BranchValidatorService,
+    private readonly permissionsService: PermissionsService,
   ) {
     this.realtimeAnonClient = createClient(
       this.config.getOrThrow<string>('SUPABASE_URL'),
@@ -894,12 +896,16 @@ export class AuthService {
       throw new UnauthorizedException('User not found');
     }
 
-    const [permissions, features, { business_type, activity }] =
+    const [basePermissions, features, { business_type, activity }] =
       await Promise.all([
         this.getUserPermissions(user.role),
         this.getTenantFeatures(user.tenant_id),
         this.getTenantBusinessType(user.tenant_id),
       ]);
+    const permissions = await this.resolveMePermissions(
+      user,
+      basePermissions,
+    );
 
     return {
       id: user.id,
@@ -915,6 +921,26 @@ export class AuthService {
       permissions,
       features,
     };
+  }
+
+  // The effective set (primary role + held roles + tenant overrides + per-user
+  // overrides, DENY applied) is the single source of truth. It is NOT unioned
+  // with the base-role keys: that would re-add a key removed by a DENY. Only if
+  // the lookup fails does /auth/me answer with the plain base-role keys rather
+  // than failing the whole call.
+  private async resolveMePermissions(
+    user: { id: string; role: string; tenant_id: string | null },
+    base: string[],
+  ): Promise<string[]> {
+    try {
+      return await this.permissionsService.getEffectiveKeysForUser(
+        user.id,
+        user.tenant_id,
+        user.role,
+      );
+    } catch {
+      return base;
+    }
   }
 
   async revokeSession(

@@ -54,6 +54,7 @@ function buildService(
     config,
     auditService,
     branchValidator,
+    {} as any,
   );
   return { service, branchValidator };
 }
