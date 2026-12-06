@@ -8,6 +8,10 @@ import { AuditService } from '../../core/audit/audit.service';
 import { StorageService } from '../../shared/storage/storage.service';
 import { PrintRepository } from './print.repository';
 import {
+  InvoiceViewer,
+  InvoiceViewScopeService,
+} from '../../core/security/invoice-view-scope';
+import {
   normalizeInvoiceTemplate,
   normalizeTemplate,
   resolveTemplate,
@@ -65,6 +69,7 @@ export class PrintService {
     private readonly repo: PrintRepository,
     private readonly storage: StorageService,
     private readonly audit: AuditService,
+    private readonly viewScope: InvoiceViewScopeService,
   ) {}
 
   // ---------------------------------------------------------------- templates
@@ -207,10 +212,11 @@ export class PrintService {
   async getInvoicePayload(
     tenantId: string,
     orderId: string,
-    opts: { tendered?: number } = {},
+    opts: { tendered?: number; viewer: InvoiceViewer },
   ): Promise<InvoicePrintPayload> {
     const tenant = await this.requireTenant(tenantId);
     const order = await this.requireOrder(tenantId, orderId);
+    await this.assertCanView(opts.viewer, order, 'invoice');
     const branch = order.branch_id
       ? await this.repo.getBranch(tenantId, order.branch_id)
       : null;
@@ -317,10 +323,12 @@ export class PrintService {
   async getKitchenPayload(
     tenantId: string,
     orderId: string,
-    opts: { all?: boolean } = {},
+    opts: { all?: boolean; viewer: InvoiceViewer },
   ): Promise<KitchenPrintPayload> {
     const tenant = await this.requireTenant(tenantId);
     const order = await this.requireOrder(tenantId, orderId);
+    // kitchen tickets: tenant + branch only, no ownership (colleagues print each other's orders)
+    await this.assertCanView(opts.viewer, order, 'branch');
     const branch = order.branch_id
       ? await this.repo.getBranch(tenantId, order.branch_id)
       : null;
@@ -413,6 +421,17 @@ export class PrintService {
     const tenant = await this.repo.getTenant(tenantId);
     if (!tenant) throw new NotFoundException('Tenant not found');
     return tenant as Record<string, any>;
+  }
+
+  /** Not allowed looks exactly like not found (same status and message). */
+  private async assertCanView(
+    viewer: InvoiceViewer,
+    order: Record<string, any>,
+    mode: 'invoice' | 'branch',
+  ) {
+    if (!(await this.viewScope.canView(viewer, order, mode))) {
+      throw new NotFoundException('Order not found');
+    }
   }
 
   private async requireOrder(tenantId: string, orderId: string) {

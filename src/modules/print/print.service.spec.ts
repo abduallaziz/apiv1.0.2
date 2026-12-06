@@ -1,6 +1,7 @@
 import { PrintService, detectImageType } from './print.service';
 
 const TENANT = 't1';
+const V = { tenantId: TENANT, userId: 'u1', user: { sub: 'u1', role: 'cashier', tenant_id: TENANT } as any, isolatedBranchId: null };
 const baseTenant = {
   id: TENANT,
   name: 'Sefay Wash',
@@ -90,14 +91,14 @@ function build(
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
 
-  const svc = new PrintService(repo as any, storage as any, audit as any);
+  const svc = new PrintService(repo as any, storage as any, audit as any, { canView: jest.fn().mockResolvedValue(true) } as any);
   return { svc };
 }
 
 describe('PrintService.getInvoicePayload', () => {
   it('returns the full payload shape with tenant fallbacks and no QR by default', async () => {
     const { svc } = build();
-    const p = await svc.getInvoicePayload(TENANT, order.id);
+    const p = await svc.getInvoicePayload(TENANT, order.id, { viewer: V });
     expect(p.order_number).toBe('00ABCD');
     expect(p.business).toMatchObject({
       name: 'Sefay Wash',
@@ -123,10 +124,10 @@ describe('PrintService.getInvoicePayload', () => {
   it('computes change only for cash with a valid tendered amount', async () => {
     const { svc } = build();
     expect(
-      (await svc.getInvoicePayload(TENANT, order.id, { tendered: 50 })).change,
+      (await svc.getInvoicePayload(TENANT, order.id, { tendered: 50, viewer: V })).change,
     ).toBe(21.25);
     expect(
-      (await svc.getInvoicePayload(TENANT, order.id, { tendered: 10 })).change,
+      (await svc.getInvoicePayload(TENANT, order.id, { tendered: 10, viewer: V })).change,
     ).toBeNull();
   });
 
@@ -134,7 +135,7 @@ describe('PrintService.getInvoicePayload', () => {
     const { svc } = build({
       order: { payment_method: 'split', cash_amount: 10, card_amount: 18.75 },
     });
-    const p = await svc.getInvoicePayload(TENANT, order.id, { tendered: 99 });
+    const p = await svc.getInvoicePayload(TENANT, order.id, { tendered: 99, viewer: V });
     expect(p.payments).toEqual([
       { method: 'cash', amount: 10 },
       { method: 'card', amount: 18.75 },
@@ -145,13 +146,13 @@ describe('PrintService.getInvoicePayload', () => {
   it('QR only when qr_enabled AND a tax number exists', async () => {
     const on = build({ tenant: { invoice_template: { qr_enabled: true } } });
     expect(
-      (await on.svc.getInvoicePayload(TENANT, order.id)).qr_base64,
+      (await on.svc.getInvoicePayload(TENANT, order.id, { viewer: V })).qr_base64,
     ).toEqual(expect.any(String));
 
     const noTax = build({
       tenant: { tax_number: null, invoice_template: { qr_enabled: true } },
     });
-    const p = await noTax.svc.getInvoicePayload(TENANT, order.id);
+    const p = await noTax.svc.getInvoicePayload(TENANT, order.id, { viewer: V });
     expect(p.qr_base64).toBeNull();
     expect(p.business.tax_number).toBeNull();
   });
@@ -167,7 +168,7 @@ describe('PrintService.getInvoicePayload', () => {
         },
       },
     });
-    const p = await svc.getInvoicePayload(TENANT, order.id);
+    const p = await svc.getInvoicePayload(TENANT, order.id, { viewer: V });
     expect(p.template.paper_width).toBe('A4');
     expect(p.business.footer).toBe('B');
     expect(p.business.name).toBe('Branch Name');
@@ -180,11 +181,11 @@ describe('PrintService.getInvoicePayload', () => {
       },
     });
     expect(
-      (await a.svc.getInvoicePayload(TENANT, order.id)).business.logo_url,
+      (await a.svc.getInvoicePayload(TENANT, order.id, { viewer: V })).business.logo_url,
     ).toBe('https://signed/logo');
     const b = build({ tenant: { invoice_template: { show_logo: false } } });
     expect(
-      (await b.svc.getInvoicePayload(TENANT, order.id)).business.logo_url,
+      (await b.svc.getInvoicePayload(TENANT, order.id, { viewer: V })).business.logo_url,
     ).toBeNull();
   });
 });
@@ -192,25 +193,25 @@ describe('PrintService.getInvoicePayload', () => {
 describe('PrintService.getKitchenPayload', () => {
   it('has no prices and skips lines the kitchen already handled', async () => {
     const { svc } = build({ order: { table_id: 't5' } });
-    const p = await svc.getKitchenPayload(TENANT, order.id);
+    const p = await svc.getKitchenPayload(TENANT, order.id, { viewer: V });
     expect(p.items.map((i) => i.name)).toEqual(['Wash', 'Soup']);
     expect(JSON.stringify(p)).not.toMatch(/price|total|"tax"/);
     expect(p.table_name).toBe('T5');
     expect(p.only_unsent).toBe(true);
-    const all = await svc.getKitchenPayload(TENANT, order.id, { all: true });
+    const all = await svc.getKitchenPayload(TENANT, order.id, { all: true, viewer: V });
     expect(all.items).toHaveLength(3);
   });
 
   it('auto_print follows kitchen_auto_print, not the invoice auto_print', async () => {
     // invoice auto-print ON, kitchen switch not set -> kitchen stays manual
     const off = build({ order: { table_id: 't5' } });
-    expect((await off.svc.getKitchenPayload(TENANT, order.id)).auto_print).toBe(false);
+    expect((await off.svc.getKitchenPayload(TENANT, order.id, { viewer: V })).auto_print).toBe(false);
 
     const on = build({
       order: { table_id: 't5' },
       tenant: { printer_settings: { auto_print: false, kitchen_auto_print: true } },
     });
-    const p = await on.svc.getKitchenPayload(TENANT, order.id);
+    const p = await on.svc.getKitchenPayload(TENANT, order.id, { viewer: V });
     expect(p.auto_print).toBe(true);
   });
 });

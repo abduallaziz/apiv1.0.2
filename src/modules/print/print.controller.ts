@@ -26,6 +26,7 @@ import { JwtPayload } from '../../shared/types/jwt-payload.type';
 import { PrintService } from './print.service';
 import { TemplateQueryDto, UpdateTemplateDto } from './dto/update-template.dto';
 import { TemplateKind } from './print.types';
+import { toInvoiceViewer } from '../../core/security/invoice-view-scope';
 
 enum KindEnum {
   invoice = 'invoice',
@@ -44,6 +45,7 @@ export class PrintController {
   @RequirePermission('invoice.view')
   invoice(
     @GetTenant() tenant: TenantContext,
+    @CurrentUser() user: JwtPayload,
     @Param('orderId', ParseUUIDPipe) orderId: string,
     @Query('tendered') tendered?: string,
   ) {
@@ -56,6 +58,7 @@ export class PrintController {
     }
     return this.service.getInvoicePayload(tenant.tenantId, orderId, {
       tendered: t,
+      viewer: toInvoiceViewer(tenant, user),
     });
   }
 
@@ -63,11 +66,13 @@ export class PrintController {
   @RequirePermission('invoice.view')
   kitchen(
     @GetTenant() tenant: TenantContext,
+    @CurrentUser() user: JwtPayload,
     @Param('orderId', ParseUUIDPipe) orderId: string,
     @Query('all') all?: string,
   ) {
     return this.service.getKitchenPayload(tenant.tenantId, orderId, {
       all: all === 'true' || all === '1',
+      viewer: toInvoiceViewer(tenant, user),
     });
   }
 
