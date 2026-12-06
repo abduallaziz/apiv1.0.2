@@ -16,6 +16,8 @@ import { PermissionGuard } from '../../core/permissions/permission.guard';
 import { RequirePermission } from '../../core/permissions/require-permission.decorator';
 import { GetTenant } from '../../core/tenant/get-tenant.decorator';
 import { TenantContext } from '../../core/tenant/tenant-context';
+import { JwtPayload } from '../../shared/types/jwt-payload.type';
+import { toInvoiceViewer } from '../../core/security/invoice-view-scope';
 
 // Returns reuse the existing invoice.cancel permission (the people who may
 // cancel an invoice may return part of it); no new permission to seed.
@@ -26,8 +28,16 @@ export class SalesReturnsController {
 
   @Get()
   @RequirePermission('invoice.view')
-  getForOrder(@Param('id') id: string, @GetTenant() tenant: TenantContext) {
-    return this.service.getForOrder(tenant, id);
+  getForOrder(
+    @Param('id') id: string,
+    @GetTenant() tenant: TenantContext,
+    @Req() req: Request,
+  ) {
+    return this.service.getForOrder(
+      tenant,
+      id,
+      toInvoiceViewer(tenant, req.user as JwtPayload),
+    );
   }
 
   @Post('preview')
@@ -39,7 +49,13 @@ export class SalesReturnsController {
     @Req() req: Request,
   ) {
     const user = req.user as { sub: string };
-    return this.service.preview(tenant, id, dto, user.sub);
+    return this.service.preview(
+      tenant,
+      id,
+      dto,
+      user.sub,
+      toInvoiceViewer(tenant, req.user as JwtPayload),
+    );
   }
 
   @Post()
@@ -53,6 +69,15 @@ export class SalesReturnsController {
     const user = req.user as { sub: string; role: string };
     const ip = (req.headers['x-forwarded-for'] as string) ?? req.ip ?? '';
     const device = req.headers['user-agent'] ?? '';
-    return this.service.create(tenant, id, dto, user.sub, user.role, ip, device);
+    return this.service.create(
+      tenant,
+      id,
+      dto,
+      user.sub,
+      user.role,
+      ip,
+      device,
+      toInvoiceViewer(tenant, req.user as JwtPayload),
+    );
   }
 }

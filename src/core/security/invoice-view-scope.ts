@@ -50,6 +50,26 @@ export function toInvoiceViewer(
   };
 }
 
+/** What a list query must apply so it returns exactly the rows `canView(…, 'invoice')` would allow. */
+export type InvoiceListFilter =
+  | { kind: 'deny' }
+  | {
+      kind: 'allow';
+      /** exact branch the rows must belong to (null = any branch, central only) */
+      branchId: string | null;
+      /** true when the viewer's own branchless (legacy) orders must stay visible (restricted users) */
+      ownBranchless: boolean;
+      /** true when the viewer may see every order of the branch scope (view.all / view.branch) */
+      wholeScope: boolean;
+      /** branch whose dine-in orders the viewer may see despite ownership (null = no exception) */
+      tableBranchId: string | null;
+      /** stable tag for cache keys: equal tag => equal visible rows for equal filters */
+      cacheTag: string;
+    };
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * The single place that decides whether a user may see an order. Reused by every route that
  * prints or reads an invoice so the rules are never copied.
@@ -128,6 +148,107 @@ export class InvoiceViewScopeService {
     if (await this.has(viewer, 'invoice.view.all')) return true;
     if (await this.has(viewer, 'invoice.view.branch')) return true;
     return this.tableException(viewer, order, orderBranch, userBranch);
+  }
+
+  /**
+   * A held (parked) cart: tenant + branch like a kitchen ticket, then only the one who parked it,
+   * or anyone when it was parked as shared (`all_cashiers`) - the same rule `findHeldOrders` lists by.
+   */
+  async canViewHeld(
+    viewer: InvoiceViewer,
+    order:
+      | (ViewableOrder & {
+          held?: boolean | null;
+          held_by?: string | null;
+          held_visibility?: string | null;
+        })
+      | null
+      | undefined,
+  ): Promise<boolean> {
+    if (!order || order.held !== true) return false;
+    if (!(await this.canView(viewer, order, 'branch'))) return false;
+    if (order.held_visibility === 'all_cashiers') return true;
+    return !!order.held_by && order.held_by === viewer.userId;
+  }
+
+  /**
+   * Query-level counterpart of `canView(…, 'invoice')` for list endpoints, so pagination and totals
+   * stay correct. Fails closed (deny) on any error.
+   */
+  async listFilter(
+    viewer: InvoiceViewer,
+    requestedBranchId: string | null | undefined,
+  ): Promise<InvoiceListFilter> {
+    try {
+      if (!viewer?.tenantId || !viewer.userId) return { kind: 'deny' };
+      const userBranch = viewer.user?.branch_id ?? null;
+      const contextBranch = viewer.isolatedBranchId;
+      if (userBranch && !UUID_RE.test(userBranch)) return { kind: 'deny' };
+      if (contextBranch && !UUID_RE.test(contextBranch))
+        return { kind: 'deny' };
+      if (requestedBranchId && !UUID_RE.test(requestedBranchId))
+        return { kind: 'deny' };
+      if (!UUID_RE.test(viewer.userId)) return { kind: 'deny' };
+
+      let branchId: string | null = null;
+      if (contextBranch !== null) branchId = contextBranch;
+      if (userBranch !== null) {
+        if (branchId !== null && branchId !== userBranch)
+          return { kind: 'deny' };
+        branchId = userBranch;
+      }
+      if (requestedBranchId) {
+        if (branchId !== null && branchId !== requestedBranchId)
+          return { kind: 'deny' };
+        branchId = requestedBranchId;
+      }
+      if (branchId !== null) {
+        const access = await this.branchAuthorization.authorizeRecordAccess(
+          {
+            tenantId: viewer.tenantId,
+            userId: viewer.userId,
+            branchId: userBranch,
+          },
+          branchId,
+        );
+        if (!access.allowed) return { kind: 'deny' };
+      }
+
+      const restricted = userBranch !== null || contextBranch !== null;
+      const wholeScope =
+        (await this.has(viewer, 'invoice.view.all')) ||
+        (await this.has(viewer, 'invoice.view.branch'));
+      let tableBranchId: string | null = null;
+      if (!wholeScope && (await this.has(viewer, 'tables.manage'))) {
+        tableBranchId = userBranch ?? (await this.openShiftBranch(viewer));
+        if (tableBranchId !== null && !UUID_RE.test(tableBranchId))
+          tableBranchId = null;
+        // a requested/forced branch narrows the exception too
+        if (
+          tableBranchId !== null &&
+          branchId !== null &&
+          tableBranchId !== branchId
+        )
+          tableBranchId = null;
+      }
+      const cacheTag =
+        !restricted && wholeScope
+          ? 'shared'
+          : `u:${viewer.userId}:t:${tableBranchId ?? 'none'}:w:${wholeScope ? 1 : 0}`;
+      return {
+        kind: 'allow',
+        branchId,
+        ownBranchless: restricted,
+        wholeScope,
+        tableBranchId,
+        cacheTag,
+      };
+    } catch (err) {
+      this.logger.warn(
+        `invoice list filter failed closed: ${err instanceof Error ? err.message : err}`,
+      );
+      return { kind: 'deny' };
+    }
   }
 
   /** A colleague's dine-in order, inside the branch the user is authorized for. */

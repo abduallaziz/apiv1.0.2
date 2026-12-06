@@ -3,7 +3,11 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
+import {
+  InvoiceViewScopeService,
+  InvoiceViewer,
+} from '../../core/security/invoice-view-scope';
 import { TenantContext } from '../../core/tenant/tenant.context';
 import { AuditService } from '../../core/audit/audit.service';
 import { RedisCacheService } from '../../core/cache/redis-cache.service';
@@ -37,7 +41,30 @@ export class SalesReturnsService {
     private readonly audit: AuditService,
     private readonly cache: RedisCacheService,
     private readonly zatca: ZatcaService,
+    // Fail closed: without the scope service every return read/preview/create is refused (404).
+    @Optional() private readonly viewScope?: InvoiceViewScopeService,
   ) {}
+
+  /** S2: 404 (same as "not found") unless the viewer may see the invoice - runs before any return logic. */
+  private async assertViewer(
+    tenant: TenantContext,
+    orderId: string,
+    viewer: InvoiceViewer,
+  ) {
+    let row: Awaited<ReturnType<SalesReturnsRepository['findViewRow']>> = null;
+    try {
+      row = await this.repo.findViewRow(tenant.tenantId, orderId);
+    } catch {
+      row = null; // fail closed: an unreadable order is a 404
+    }
+    if (
+      !row ||
+      !this.viewScope ||
+      !(await this.viewScope.canView(viewer, row, 'invoice'))
+    ) {
+      throw new NotFoundException('Invoice not found');
+    }
+  }
 
   /** Branch isolation: an order of another branch behaves as if it did not exist. */
   private async assertOrderVisible(tenant: TenantContext, orderId: string) {
@@ -47,7 +74,12 @@ export class SalesReturnsService {
     }
   }
 
-  async getForOrder(tenant: TenantContext, orderId: string) {
+  async getForOrder(
+    tenant: TenantContext,
+    orderId: string,
+    viewer: InvoiceViewer,
+  ) {
+    await this.assertViewer(tenant, orderId, viewer);
     await this.assertOrderVisible(tenant, orderId);
     const info = await this.repo.getOrderReturnInfo(tenant.tenantId, orderId);
     if (!info) throw new NotFoundException('Invoice not found');
@@ -60,7 +92,9 @@ export class SalesReturnsService {
     dto: CreateSalesReturnDto,
     actorId: string,
     dryRun: boolean,
+    viewer: InvoiceViewer,
   ): Promise<SalesReturnResult> {
+    await this.assertViewer(tenant, orderId, viewer);
     // A cash refund is paid from the CURRENT open register of the person
     // processing the return (owner decision 2026-11-09); the database
     // function rejects a cash refund when this is null.
@@ -92,8 +126,9 @@ export class SalesReturnsService {
     orderId: string,
     dto: CreateSalesReturnDto,
     actorId: string,
+    viewer: InvoiceViewer,
   ) {
-    return this.run(tenant, orderId, dto, actorId, true);
+    return this.run(tenant, orderId, dto, actorId, true, viewer);
   }
 
   async create(
@@ -104,8 +139,9 @@ export class SalesReturnsService {
     actorRole: string,
     ip: string,
     device: string,
+    viewer: InvoiceViewer,
   ) {
-    const result = await this.run(tenant, orderId, dto, actorId, false);
+    const result = await this.run(tenant, orderId, dto, actorId, false, viewer);
 
     await this.audit.log({
       tenant_id: tenant.tenantId,

@@ -56,6 +56,26 @@ export class SalesReturnsRepository {
    * Branch isolation: true when the order belongs to `branchId`. Legacy orders without a branch
    * count as main-branch orders (the backfill assigns them there when isolation is enabled).
    */
+  /** The few order columns the invoice view-scope decision needs. */
+  async findViewRow(
+    tenantId: string | null,
+    orderId: string,
+  ): Promise<{
+    tenant_id: string | null;
+    branch_id: string | null;
+    cashier_id: string | null;
+    table_id: string | null;
+  } | null> {
+    let q = this.supabase
+      .from('orders')
+      .select('tenant_id, branch_id, cashier_id, table_id')
+      .eq('id', orderId);
+    if (tenantId) q = q.eq('tenant_id', tenantId);
+    const { data, error } = await q.maybeSingle();
+    if (error) throw error;
+    return data;
+  }
+
   async orderInBranch(
     tenantId: string,
     orderId: string,

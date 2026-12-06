@@ -23,6 +23,12 @@ function build() {
       lines: [],
     }),
     getOrderReturnInfo: jest.fn(),
+    findViewRow: jest.fn().mockResolvedValue({
+      tenant_id: 'tenant-1',
+      branch_id: null,
+      cashier_id: 'user-1',
+      table_id: null,
+    }),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const cache = { delByPrefix: jest.fn().mockResolvedValue(undefined) };
@@ -32,14 +38,31 @@ function build() {
     audit as never,
     cache as never,
     zatca as never,
+    { canView: jest.fn().mockResolvedValue(true) } as never, // allow-all: scope rules are covered in invoice-view-scope specs
   );
   return { service, repo, audit, cache, zatca };
 }
 
+const VIEWER = {
+  tenantId: 'tenant-1',
+  userId: 'user-1',
+  user: { sub: 'user-1' } as never,
+  isolatedBranchId: null,
+};
+
 describe('SalesReturnsService', () => {
   it('passes the CURRENT open register of the actor to the database function', async () => {
     const { service, repo } = build();
-    await service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev');
+    await service.create(
+      TENANT,
+      'order-1',
+      DTO,
+      'user-1',
+      'owner',
+      'ip',
+      'dev',
+      VIEWER,
+    );
     expect(repo.findOpenShiftId).toHaveBeenCalledWith('tenant-1', 'user-1');
     expect(repo.callCreate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -54,7 +77,16 @@ describe('SalesReturnsService', () => {
   it('sends a null shift when the actor has no open register (the database blocks cash refunds)', async () => {
     const { service, repo } = build();
     repo.findOpenShiftId.mockResolvedValue(null);
-    await service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev');
+    await service.create(
+      TENANT,
+      'order-1',
+      DTO,
+      'user-1',
+      'owner',
+      'ip',
+      'dev',
+      VIEWER,
+    );
     expect(repo.callCreate).toHaveBeenCalledWith(
       expect.objectContaining({ shiftId: null }),
     );
@@ -62,7 +94,16 @@ describe('SalesReturnsService', () => {
 
   it('records an audit row and clears the invoice list cache after a real return', async () => {
     const { service, audit, cache } = build();
-    await service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev');
+    await service.create(
+      TENANT,
+      'order-1',
+      DTO,
+      'user-1',
+      'owner',
+      'ip',
+      'dev',
+      VIEWER,
+    );
     expect(audit.log).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'invoice.return',
@@ -80,7 +121,7 @@ describe('SalesReturnsService', () => {
 
   it('preview is a dry run: nothing audited, nothing invalidated', async () => {
     const { service, repo, audit, cache } = build();
-    await service.preview(TENANT, 'order-1', DTO, 'user-1');
+    await service.preview(TENANT, 'order-1', DTO, 'user-1', VIEWER);
     expect(repo.callCreate).toHaveBeenCalledWith(
       expect.objectContaining({ dryRun: true }),
     );
@@ -95,10 +136,28 @@ describe('SalesReturnsService', () => {
       message: 'Cannot return 2 of "Soap" - only 1 remaining',
     });
     await expect(
-      service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev'),
+      service.create(
+        TENANT,
+        'order-1',
+        DTO,
+        'user-1',
+        'owner',
+        'ip',
+        'dev',
+        VIEWER,
+      ),
     ).rejects.toThrow('Cannot return 2 of "Soap" - only 1 remaining');
     await expect(
-      service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev'),
+      service.create(
+        TENANT,
+        'order-1',
+        DTO,
+        'user-1',
+        'owner',
+        'ip',
+        'dev',
+        VIEWER,
+      ),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
@@ -106,7 +165,16 @@ describe('SalesReturnsService', () => {
     const { service, repo, audit } = build();
     repo.callCreate.mockRejectedValue(new Error('connection lost'));
     await expect(
-      service.create(TENANT, 'order-1', DTO, 'user-1', 'owner', 'ip', 'dev'),
+      service.create(
+        TENANT,
+        'order-1',
+        DTO,
+        'user-1',
+        'owner',
+        'ip',
+        'dev',
+        VIEWER,
+      ),
     ).rejects.toThrow('connection lost');
     expect(audit.log).not.toHaveBeenCalled();
   });
@@ -114,8 +182,8 @@ describe('SalesReturnsService', () => {
   it('getForOrder: 404 when the order is not in this tenant', async () => {
     const { service, repo } = build();
     repo.getOrderReturnInfo.mockResolvedValue(null);
-    await expect(service.getForOrder(TENANT, 'nope')).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
+    await expect(
+      service.getForOrder(TENANT, 'nope', VIEWER),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 });

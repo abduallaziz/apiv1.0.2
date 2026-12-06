@@ -26,6 +26,9 @@ import { TenantContext } from '../../core/tenant/tenant-context';
 import { BranchScoped } from '../../core/security/branch-scoped.decorator';
 import { EffectiveBranchId } from '../../core/security/effective-branch-id.decorator';
 import { Request } from 'express';
+import { CurrentUser } from '../../shared/decorators/current-user.decorator';
+import { JwtPayload } from '../../shared/types/jwt-payload.type';
+import { toInvoiceViewer } from '../../core/security/invoice-view-scope';
 
 @UseGuards(JwtAuthGuard, TenantGuard, PermissionGuard)
 @Controller('invoices')
@@ -76,6 +79,7 @@ export class InvoicesController {
   @BranchScoped()
   async findAll(
     @GetTenant() tenant: TenantContext,
+    @CurrentUser() user: JwtPayload,
     @EffectiveBranchId() effectiveBranchId: string | null | undefined,
     @Query('date_from') dateFrom?: string,
     @Query('date_to') dateTo?: string,
@@ -91,6 +95,7 @@ export class InvoicesController {
       page,
       perPage,
       status,
+      toInvoiceViewer(tenant, user),
     );
   }
 
@@ -140,8 +145,13 @@ export class InvoicesController {
   async getHeldOrder(
     @Param('id') id: string,
     @GetTenant() tenant: TenantContext,
+    @CurrentUser() user: JwtPayload,
   ) {
-    return this.invoicesService.getHeldOrder(tenant, id);
+    return this.invoicesService.getHeldOrder(
+      tenant,
+      id,
+      toInvoiceViewer(tenant, user),
+    );
   }
 
   @Patch('held/:id/visibility')
@@ -176,8 +186,16 @@ export class InvoicesController {
 
   @Get(':id')
   @RequirePermission('invoice.view')
-  async findById(@Param('id') id: string, @GetTenant() tenant: TenantContext) {
-    return this.invoicesService.findById(tenant, id);
+  async findById(
+    @Param('id') id: string,
+    @GetTenant() tenant: TenantContext,
+    @CurrentUser() jwt: JwtPayload,
+  ) {
+    return this.invoicesService.findById(
+      tenant,
+      id,
+      toInvoiceViewer(tenant, jwt),
+    );
   }
 
   // G6 — edits ONLY the non-financial note, completed invoices included.
@@ -200,6 +218,7 @@ export class InvoicesController {
       user.role,
       ip,
       device,
+      toInvoiceViewer(tenant, req.user as JwtPayload),
     );
   }
 
@@ -223,6 +242,7 @@ export class InvoicesController {
       user.role,
       ip,
       device,
+      toInvoiceViewer(tenant, req.user as JwtPayload),
     );
   }
 }

@@ -24,6 +24,12 @@ function build(opts: {
     createWithItemsPooled: jest.fn().mockResolvedValue({ id: 'order-1' }),
     getInvoiceNumberFormat: jest.fn().mockResolvedValue({ prefix: 'INV-', padding: 6 }),
     getBranchDefaultWarehouse: jest.fn().mockResolvedValue(null),
+    findViewRow: jest.fn().mockResolvedValue({
+      tenant_id: 't1',
+      branch_id: 'b1',
+      cashier_id: 'u1',
+      table_id: null,
+    }),
     findById: jest.fn().mockResolvedValue({
       id: 'order-1',
       status: 'completed',
@@ -79,9 +85,18 @@ function build(opts: {
     { previewSelection: jest.fn(), redeemSelected: jest.fn() } as any,
     {} as any,
     { enabled: false } as any, // zatca
+    undefined, // branchRefs
+    { canView: jest.fn().mockResolvedValue(true) } as never, // viewScope (allow-all: scope rules are covered in invoice-view-scope specs)
   );
   return { service, repo, audit, customers, tenantsRepo };
 }
+
+const VIEWER = {
+  tenantId: 't1',
+  userId: 'u1',
+  user: { sub: 'u1' } as never,
+  isolatedBranchId: null,
+};
 
 const T = new TenantContext('t1', 'b1');
 const dto = (extra: Record<string, unknown> = {}) =>
@@ -240,6 +255,7 @@ describe('G6 invoice note after the sale', () => {
       'cashier',
       'ip',
       'dev',
+      VIEWER,
     );
     expect(repo.updateNote).toHaveBeenCalledWith(T, 'order-1', 'new');
     expect(res).toEqual({ id: 'order-1', notes: 'new' });
@@ -251,7 +267,7 @@ describe('G6 invoice note after the sale', () => {
 
   it('empty text clears the note', async () => {
     const { service, repo } = build({});
-    await service.updateNote(T, 'order-1', '   ', 'u1', 'c', 'ip', 'd');
+    await service.updateNote(T, 'order-1', '   ', 'u1', 'c', 'ip', 'd', VIEWER);
     expect(repo.updateNote).toHaveBeenCalledWith(T, 'order-1', null);
   });
 
@@ -259,7 +275,7 @@ describe('G6 invoice note after the sale', () => {
     const { service, repo } = build({});
     repo.findById.mockResolvedValue(null);
     await expect(
-      service.updateNote(T, 'x', 'n', 'u1', 'c', 'ip', 'd'),
+      service.updateNote(T, 'x', 'n', 'u1', 'c', 'ip', 'd', VIEWER),
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 });

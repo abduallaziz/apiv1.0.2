@@ -10,6 +10,7 @@ import type { PoolClient } from 'pg';
 import { scopeToBranch } from '../../../core/tenant/branch-scope.util';
 import { resolveTemplate } from '../../print/print-template.util';
 import type { InvoiceTemplate } from '../../print/print.types';
+import type { InvoiceListFilter } from '../../../core/security/invoice-view-scope';
 
 export interface PooledInvoiceItem {
   item_id: string;
@@ -50,6 +51,21 @@ export interface FreeItemBasics {
   has_variants: boolean;
   variants: { id: string; name: string; price_adjustment: number }[];
 }
+
+type ViewQuery = {
+  eq(column: string, value: string): ViewQuery;
+  or(expression: string): ViewQuery;
+};
+
+type ViewRow = {
+  tenant_id: string | null;
+  branch_id: string | null;
+  cashier_id: string | null;
+  table_id: string | null;
+  held: boolean | null;
+  held_by: string | null;
+  held_visibility: string | null;
+};
 
 @Injectable()
 export class InvoicesRepository extends ScopedRepository {
@@ -356,6 +372,54 @@ export class InvoicesRepository extends ScopedRepository {
     return query;
   }
 
+  /**
+   * Narrows a list to what the viewer may see (mirror of InvoiceViewScopeService.canView).
+   * Every interpolated value is a validated UUID (listFilter rejects anything else).
+   */
+  private applyViewFilter<Q>(base: Q, f: InvoiceListFilter, me: string): Q {
+    const query = base as unknown as ViewQuery;
+    if (f.kind === 'deny')
+      return query.eq(
+        'id',
+        '00000000-0000-0000-0000-000000000000',
+      ) as unknown as Q;
+    if (f.wholeScope) {
+      if (f.branchId === null) return base;
+      if (!f.ownBranchless)
+        return query.eq('branch_id', f.branchId) as unknown as Q;
+      return query.or(
+        `branch_id.eq.${f.branchId},and(branch_id.is.null,cashier_id.eq.${me})`,
+      ) as unknown as Q;
+    }
+    const parts: string[] = [];
+    if (f.branchId === null) parts.push(`cashier_id.eq.${me}`);
+    else if (f.ownBranchless)
+      parts.push(
+        `and(cashier_id.eq.${me},or(branch_id.eq.${f.branchId},branch_id.is.null))`,
+      );
+    else parts.push(`and(cashier_id.eq.${me},branch_id.eq.${f.branchId})`);
+    if (f.tableBranchId)
+      parts.push(`and(table_id.not.is.null,branch_id.eq.${f.tableBranchId})`);
+    return query.or(parts.join(',')) as unknown as Q;
+  }
+
+  /** The few order columns the view-scope decision needs (no financial data). */
+  async findViewRow(
+    tenant: TenantContext,
+    id: string,
+  ): Promise<ViewRow | null> {
+    let q = this.supabase
+      .from('orders')
+      .select(
+        'tenant_id, branch_id, cashier_id, table_id, held, held_by, held_visibility',
+      )
+      .eq('id', id);
+    if (tenant.tenantId) q = q.eq('tenant_id', tenant.tenantId);
+    const { data, error } = await q.maybeSingle<ViewRow>();
+    if (error) throw error;
+    return data;
+  }
+
   async findAll(
     tenant: TenantContext,
     branchId?: string,
@@ -363,6 +427,7 @@ export class InvoicesRepository extends ScopedRepository {
     dateTo?: string,
     pagination: PaginationDto = new PaginationDto(),
     status?: string,
+    view?: { filter: InvoiceListFilter; userId: string },
   ) {
     // الطلبات المعلقة المحذوفة (استُؤنفت في الكاشير أو حذفها المستخدم من شاشة
     // الطلبات المعلقة) تُعلَّم بـ deleted_at ويبقى status='pending' كما هو — بدون
@@ -375,6 +440,7 @@ export class InvoicesRepository extends ScopedRepository {
       .or('table_id.is.null,status.neq.pending');
 
     if (branchId) query = query.eq('branch_id', branchId);
+    if (view) query = this.applyViewFilter(query, view.filter, view.userId);
     if (dateFrom) query = query.gte('created_at', dateFrom);
     if (dateTo) query = query.lte('created_at', dateTo + 'T23:59:59.999Z');
     if (status) query = query.eq('status', status);

@@ -91,8 +91,14 @@ const invoicesListCacheKey = (
   status: string | undefined,
   page: number,
   perPage: number,
+  scopeTag: string,
 ) =>
-  `invoices:list:tenant:${tenantId}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}`;
+  `invoices:list:tenant:${tenantId}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}:scope:${scopeTag}`;
+
+import {
+  InvoiceViewScopeService,
+  InvoiceViewer,
+} from '../../core/security/invoice-view-scope';
 
 @Injectable()
 export class InvoicesService {
@@ -122,7 +128,37 @@ export class InvoicesService {
     private readonly packagingLevelsRepo: ItemPackagingLevelsRepository,
     private readonly zatca: ZatcaService,
     @Optional() private readonly branchRefs?: BranchReferenceValidator,
+    // Fail closed: without the scope service every read/cancel/note is refused (404).
+    @Optional() private readonly viewScope?: InvoiceViewScopeService,
   ) {}
+
+  private async loadViewRow(tenant: TenantContext, id: string) {
+    try {
+      return await this.repo.findViewRow(tenant, id);
+    } catch {
+      return null; // fail closed: an unreadable order is a 404
+    }
+  }
+
+  /**
+   * Invoice view scope (S2): 404 - identical to "not found" - unless the viewer may see the order.
+   * Runs BEFORE any read of invoice data or any state change.
+   */
+  private async assertCanView(
+    tenant: TenantContext,
+    id: string,
+    viewer: InvoiceViewer,
+    notFound = 'Invoice not found',
+  ): Promise<void> {
+    const row = await this.loadViewRow(tenant, id);
+    if (
+      !row ||
+      !this.viewScope ||
+      !(await this.viewScope.canView(viewer, row, 'invoice'))
+    ) {
+      throw new NotFoundException(notFound);
+    }
+  }
 
   /** Best-effort compensation when order creation fails after redemptions. */
   private async rollbackRedemptions(
@@ -1381,10 +1417,17 @@ export class InvoicesService {
     page?: string,
     perPage?: string,
     status?: string,
+    viewer?: InvoiceViewer,
   ) {
     // under branch isolation the list is ALWAYS the context branch
     if (tenant.isolated && tenant.branchId) branchId = tenant.branchId;
     const pagination = new PaginationDto(page, perPage);
+    // S2: the list only ever contains what the viewer may open (fails closed: no viewer/scope => empty)
+    const filter =
+      viewer && this.viewScope
+        ? await this.viewScope.listFilter(viewer, branchId)
+        : ({ kind: 'deny' } as const);
+    if (filter.kind === 'deny') return [];
     const cacheKey = invoicesListCacheKey(
       tenant.tenantId,
       branchId,
@@ -1393,6 +1436,7 @@ export class InvoicesService {
       status,
       pagination.page,
       pagination.perPage,
+      filter.cacheTag,
     );
 
     const cached =
@@ -1408,6 +1452,7 @@ export class InvoicesService {
       dateTo,
       pagination,
       status,
+      { filter, userId: viewer.userId },
     );
     await this.cache.set(cacheKey, data, INVOICES_LIST_TTL);
     return data;
@@ -1417,7 +1462,13 @@ export class InvoicesService {
     await this.cache.delByPrefix(`invoices:list:tenant:${tenantId}:`);
   }
 
-  async findById(tenant: TenantContext, id: string) {
+  async findById(tenant: TenantContext, id: string, viewer: InvoiceViewer) {
+    await this.assertCanView(tenant, id, viewer);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- same untyped repository result findById always returned
+    return this.loadInvoice(tenant, id);
+  }
+
+  private async loadInvoice(tenant: TenantContext, id: string) {
     const invoice = await this.repo.findById(tenant, id);
     if (!invoice) throw new NotFoundException('Invoice not found');
     return invoice;
@@ -1432,8 +1483,10 @@ export class InvoicesService {
     actorRole: string,
     ip: string,
     device: string,
+    viewer: InvoiceViewer,
   ) {
-    const before = await this.findById(tenant, id);
+    await this.assertCanView(tenant, id, viewer);
+    const before = await this.loadInvoice(tenant, id);
     const newNote = note.trim() === '' ? null : note.trim();
     const updated = await this.repo.updateNote(tenant, id, newNote);
     if (!updated) throw new NotFoundException('Invoice not found');
@@ -1466,8 +1519,10 @@ export class InvoicesService {
     actorRole: string,
     ip: string,
     device: string,
+    viewer: InvoiceViewer,
   ) {
-    const before = await this.findById(tenant, id);
+    await this.assertCanView(tenant, id, viewer);
+    const before = await this.loadInvoice(tenant, id);
 
     if (before.status === 'cancelled') {
       throw new BadRequestException('Invoice already cancelled');
@@ -1633,7 +1688,15 @@ export class InvoicesService {
     return this.repo.findHeldOrders(tenant, branchId, actorId);
   }
 
-  async getHeldOrder(tenant: TenantContext, id: string) {
+  async getHeldOrder(tenant: TenantContext, id: string, viewer: InvoiceViewer) {
+    const row = await this.loadViewRow(tenant, id);
+    if (
+      !row ||
+      !this.viewScope ||
+      !(await this.viewScope.canViewHeld(viewer, row))
+    ) {
+      throw new NotFoundException('Held order not found');
+    }
     const order = await this.repo.findById(tenant, id);
     if (!order || !(order as { held?: boolean }).held) {
       throw new NotFoundException('Held order not found');
