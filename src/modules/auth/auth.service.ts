@@ -81,27 +81,32 @@ interface RegisterUserRow {
   tenant_id: string | null;
 }
 
-interface RefreshTokenRow {
-  id: string;
-  user_id: string;
+/** Recovery window for a lost refresh response, counted from the ORIGINAL rotation (never extended). */
+export const REFRESH_RECOVERY_WINDOW_SECONDS = 120;
+const REFRESH_TOKEN_TTL_DAYS = 7;
+
+interface RotateResult {
+  status:
+    | 'rotated'
+    | 'recovered'
+    | 'invalid'
+    | 'expired'
+    | 'session_revoked'
+    | 'superseded'
+    | 'user_inactive'
+    | 'tenant_inactive'
+    | 'reuse';
+  user_id?: string;
   session_id: string;
-  is_used: boolean;
-  expires_at: string;
-}
-
-interface RefreshSessionRow {
-  id: string;
-  is_revoked: boolean;
-  user_id: string;
-  tenant_id: string | null;
-}
-
-interface RefreshUserRow {
-  id: string;
-  email: string;
-  role: string;
-  tenant_id: string | null;
-  branch_id: string | null;
+  tenant_id?: string | null;
+  recovery_count?: number;
+  user: {
+    id: string;
+    email: string;
+    role: string;
+    tenant_id: string | null;
+    branch_id: string | null;
+  };
 }
 
 interface DeviceSessionWithJoinsRow {
@@ -733,79 +738,127 @@ export class AuthService {
     }
   }
 
+  // AUTH-1: the whole rotation (validate session/user/tenant, consume the old token, store the new one)
+  // runs inside fn_rotate_refresh_token, one transaction. A database error is a 503, never a 401: the
+  // client must keep its stored token instead of signing the user out.
+  private recoveryEnabled(): boolean {
+    return this.config.get<string>('AUTH_REFRESH_RECOVERY_ENABLED') === 'true';
+  }
+
   async refresh(dto: RefreshDto, ip: string, userAgent: string) {
-    const token_hash = crypto
-      .createHash('sha256')
-      .update(dto.refresh_token)
-      .digest('hex');
+    const sha = (v: string) =>
+      crypto.createHash('sha256').update(v).digest('hex');
+    const new_refresh_token = crypto.randomBytes(64).toString('hex');
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + REFRESH_TOKEN_TTL_DAYS);
 
-    const { data: tokenRecord } = await this.supabase
-      .from('refresh_tokens')
-      .select<
-        string,
-        RefreshTokenRow
-      >('id, user_id, session_id, is_used, expires_at')
-      .eq('token_hash', token_hash)
-      .single();
+    const rpc = await this.supabase.rpc('fn_rotate_refresh_token', {
+      p_token_hash: sha(dto.refresh_token),
+      p_new_token_hash: sha(new_refresh_token),
+      p_new_expires_at: expiresAt.toISOString(),
+      // Lost-response recovery stays OFF until AUTH-3 ships a client that can use it safely: with the flag
+      // unset the request id is ignored (never stored), so the database can never recover a response.
+      p_request_hash:
+        dto.refresh_request_id && this.recoveryEnabled()
+          ? sha(dto.refresh_request_id)
+          : null,
+      p_recovery_window_seconds: REFRESH_RECOVERY_WINDOW_SECONDS,
+    });
+    const data = rpc.data as RotateResult | null;
+    const error = rpc.error;
+    if (error || !data) {
+      // never log tokens or request ids: code/message of the database error only
+      this.logger.error(
+        `refresh rotation failed: ${error?.code ?? 'no-data'} ${error?.message ?? ''}`,
+      );
+      throw new ServiceUnavailableException(
+        'Authentication service temporarily unavailable',
+      );
+    }
+    const r = data;
 
-    if (!tokenRecord) {
-      throw new UnauthorizedException('Invalid refresh token');
+    const deny = async (
+      message: string,
+      code: string,
+      action: string | null,
+      note?: string,
+    ): Promise<never> => {
+      if (action && r.user_id) {
+        await this.auditService.log({
+          tenant_id: r.tenant_id ?? null,
+          actor_id: r.user_id,
+          actor_role: 'unknown',
+          action,
+          resource_type: 'auth',
+          resource_id: r.session_id,
+          after_data: { reason: code, session_id: r.session_id, note },
+          ip_address: ip,
+          device: userAgent,
+        });
+      }
+      throw new UnauthorizedException({ message, code });
+    };
+
+    switch (r.status) {
+      case 'rotated':
+      case 'recovered':
+        break;
+      case 'invalid':
+        return deny('Invalid refresh token', 'refresh_invalid', null);
+      case 'expired':
+        return deny('Refresh token expired', 'refresh_expired', null);
+      case 'session_revoked':
+        return deny(
+          'Session revoked',
+          'session_revoked',
+          'auth.refresh_denied',
+        );
+      case 'superseded':
+        return deny(
+          'Refresh token superseded',
+          'refresh_superseded',
+          'auth.refresh_denied',
+        );
+      case 'user_inactive':
+        return deny('User not found', 'user_inactive', 'auth.refresh_denied');
+      case 'tenant_inactive':
+        return deny(
+          'Organization is inactive',
+          'tenant_inactive',
+          'auth.refresh_denied',
+        );
+      case 'reuse':
+        return deny(
+          'Token reuse detected. Session revoked.',
+          'refresh_reuse',
+          'auth.refresh_reuse',
+          'A consumed refresh token was presented again; the session was revoked. Possible theft or a client that lost a response.',
+        );
+      default:
+        throw new ServiceUnavailableException(
+          'Authentication service temporarily unavailable',
+        );
     }
 
-    if (tokenRecord.is_used) {
-      await this.supabase
-        .from('device_sessions')
-        .update({ is_revoked: true })
-        .eq('id', tokenRecord.session_id);
-
-      await this.auditService.log({
-        tenant_id: null,
-        actor_id: tokenRecord.user_id,
-        actor_role: 'unknown',
-        action: 'auth.refresh_violation',
-        resource_type: 'auth',
-        resource_id: tokenRecord.id,
-        ip_address: ip,
-        device: userAgent,
-      });
-
-      throw new UnauthorizedException('Token reuse detected. Session revoked.');
+    const user = r.user;
+    let business_type: string | null;
+    let activity: string | null;
+    let roleNames: string[];
+    try {
+      ({ business_type, activity } = await this.getTenantBusinessType(
+        user.tenant_id,
+      ));
+      roleNames = await this.getUserRoleNames(user.id);
+    } catch (e) {
+      // The rotation is already committed. A client that sent refresh_request_id can recover the
+      // response by retrying; one that did not must sign in again.
+      this.logger.error(
+        `refresh post-rotation read failed: ${e instanceof Error ? e.message : 'unknown'}`,
+      );
+      throw new ServiceUnavailableException(
+        'Authentication service temporarily unavailable',
+      );
     }
-
-    if (new Date(tokenRecord.expires_at) < new Date()) {
-      throw new UnauthorizedException('Refresh token expired');
-    }
-
-    const { data: session } = await this.supabase
-      .from('device_sessions')
-      .select<string, RefreshSessionRow>('id, is_revoked, user_id, tenant_id')
-      .eq('id', tokenRecord.session_id)
-      .single();
-
-    if (!session || session.is_revoked) {
-      throw new UnauthorizedException('Session revoked');
-    }
-
-    const { data: user } = await this.supabase
-      .from('users')
-      .select<string, RefreshUserRow>('id, email, role, tenant_id, branch_id')
-      .eq('id', tokenRecord.user_id)
-      .is('deleted_at', null)
-      .single();
-
-    if (!user) {
-      throw new UnauthorizedException('User not found');
-    }
-
-    await this.supabase
-      .from('refresh_tokens')
-      .update({ is_used: true })
-      .eq('id', tokenRecord.id);
-
-    const { business_type, activity } = await this.getTenantBusinessType(
-      user.tenant_id,
-    );
-    const roleNames = await this.getUserRoleNames(user.id);
 
     const payload: JwtPayload = {
       sub: user.id,
@@ -813,38 +866,31 @@ export class AuthService {
       role: user.role,
       roles: roleNames.length > 0 ? roleNames : [user.role],
       tenant_id: user.tenant_id,
-      session_id: session.id,
+      session_id: r.session_id,
       business_type,
       activity,
       branch_id: user.branch_id,
     };
-
     const access_token = this.jwtService.sign(payload);
-    const new_refresh_token = crypto.randomBytes(64).toString('hex');
-    const new_hash = crypto
-      .createHash('sha256')
-      .update(new_refresh_token)
-      .digest('hex');
 
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 7);
+    if (r.status === 'recovered') {
+      await this.auditService.log({
+        tenant_id: r.tenant_id ?? null,
+        actor_id: user.id,
+        actor_role: user.role,
+        action: 'auth.refresh_recovered',
+        resource_type: 'auth',
+        resource_id: r.session_id,
+        after_data: {
+          session_id: r.session_id,
+          recovery_count: r.recovery_count ?? null,
+        },
+        ip_address: ip,
+        device: userAgent,
+      });
+    }
 
-    await this.supabase.from('refresh_tokens').insert({
-      user_id: user.id,
-      session_id: session.id,
-      token_hash: new_hash,
-      expires_at: expiresAt.toISOString(),
-      is_used: false,
-    });
-
-    const [, realtime_token] = await Promise.all([
-      this.supabase
-        .from('device_sessions')
-        .update({ last_active_at: new Date().toISOString() })
-        .eq('id', session.id),
-      this.mintRealtimeToken(user.tenant_id),
-    ]);
-
+    const realtime_token = await this.mintRealtimeToken(user.tenant_id);
     return { access_token, refresh_token: new_refresh_token, realtime_token };
   }
 
@@ -856,16 +902,7 @@ export class AuthService {
     role: string,
     tenantId: string | null,
   ) {
-    await this.supabase
-      .from('refresh_tokens')
-      .update({ is_used: true })
-      .eq('session_id', sessionId)
-      .eq('is_used', false);
-
-    await this.supabase
-      .from('device_sessions')
-      .update({ is_revoked: true })
-      .eq('id', sessionId);
+    await this.revokeSessionRows([sessionId]);
 
     await this.auditService.log({
       tenant_id: tenantId,
@@ -902,10 +939,7 @@ export class AuthService {
         this.getTenantFeatures(user.tenant_id),
         this.getTenantBusinessType(user.tenant_id),
       ]);
-    const permissions = await this.resolveMePermissions(
-      user,
-      basePermissions,
-    );
+    const permissions = await this.resolveMePermissions(user, basePermissions);
 
     return {
       id: user.id,
@@ -972,15 +1006,7 @@ export class AuthService {
       throw new ForbiddenException('Cannot revoke another user session');
     }
 
-    await this.supabase
-      .from('device_sessions')
-      .update({ is_revoked: true })
-      .eq('id', dto.session_id);
-
-    await this.supabase
-      .from('refresh_tokens')
-      .update({ is_used: true })
-      .eq('session_id', dto.session_id);
+    await this.revokeSessionRows([dto.session_id]);
 
     await this.auditService.log({
       tenant_id: tenantId,
@@ -1001,25 +1027,50 @@ export class AuthService {
   // revokeSession above (mark device_sessions revoked + refresh_tokens used) so a
   // disabled employee's existing tokens stop working on their next refresh.
   async revokeAllSessionsForUser(userId: string, tenantId: string) {
-    const { data: sessions } = await this.supabase
+    const { data: sessions, error } = await this.supabase
       .from('device_sessions')
       .select<string, IdRow>('id')
       .eq('user_id', userId)
       .eq('tenant_id', tenantId)
       .eq('is_revoked', false);
+    if (error) {
+      this.logger.error(
+        `revokeAllSessionsForUser lookup failed: ${error.code}`,
+      );
+      throw new ServiceUnavailableException('Could not revoke the sessions');
+    }
 
-    const sessionIds = (sessions ?? []).map((s) => s.id);
+    await this.revokeSessionRows((sessions ?? []).map((x) => x.id));
+  }
+
+  // AUTH-1: device_sessions.is_revoked is THE security authority (fn_rotate_refresh_token checks it under
+  // a row lock and never clears it). It is written FIRST and its failure is surfaced, never swallowed.
+  // Marking the session's still-unused refresh tokens afterwards is hygiene only: it touches unused rows
+  // only (never the rows a rotation is working on) and its failure is logged, not fatal.
+  private async revokeSessionRows(sessionIds: string[]): Promise<void> {
     if (sessionIds.length === 0) return;
 
-    await this.supabase
+    const { error } = await this.supabase
       .from('device_sessions')
       .update({ is_revoked: true })
       .in('id', sessionIds);
+    if (error) {
+      this.logger.error(
+        `session revoke failed: ${error.code ?? ''} ${error.message}`,
+      );
+      throw new ServiceUnavailableException('Could not revoke the session');
+    }
 
-    await this.supabase
+    const { error: tokenError } = await this.supabase
       .from('refresh_tokens')
       .update({ is_used: true })
-      .in('session_id', sessionIds);
+      .in('session_id', sessionIds)
+      .eq('is_used', false);
+    if (tokenError) {
+      this.logger.warn(
+        `refresh token cleanup after revoke failed: ${tokenError.code ?? ''}`,
+      );
+    }
   }
 
   async getSessions(userId: string) {

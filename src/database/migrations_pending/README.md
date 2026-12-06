@@ -19,6 +19,7 @@ Status (2026-11-11) — written, UNVERIFIED on any database:
 | 262/263 rpc_tenant_guard_v2 + cutover | not written (needs the bodies of the 15 functions) |
 | 264_activity_definitions | written (provisional defaults per section, decision D8) |
 | 265_tenant_branch_activities | written |
+| 360 auth refresh rotation (AUTH-1: atomic `fn_rotate_refresh_token`, refresh_request_id recovery, new nullable columns on refresh_tokens) | written + verified 2026-12-06 on ISOLATED local Postgres+PostgREST only (src/modules/auth/auth-refresh-rotation.integration.spec.ts). Additive and idempotent (applied twice). NOT applied to sefay_test remote, staging or production; the AUTH-1 API code REQUIRES it, so migrate first, deploy the API second. |
 
 The API code that uses these objects (idempotency_key writes, webhook event table, v2 checkout,
 loyalty refund, activity endpoints) is NOT changed yet: it would fail against a database without them.
