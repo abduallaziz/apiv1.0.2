@@ -10,6 +10,7 @@ import type { PoolClient } from 'pg';
 import { scopeToBranch } from '../../../core/tenant/branch-scope.util';
 import { resolveTemplate } from '../../print/print-template.util';
 import type { InvoiceTemplate } from '../../print/print.types';
+import type { InvoiceListFilter } from '../../../core/security/invoice-view-scope';
 
 export interface PooledInvoiceItem {
   item_id: string;
@@ -51,6 +52,21 @@ export interface FreeItemBasics {
   variants: { id: string; name: string; price_adjustment: number }[];
 }
 
+type ViewQuery = {
+  eq(column: string, value: string): ViewQuery;
+  or(expression: string): ViewQuery;
+};
+
+type ViewRow = {
+  tenant_id: string | null;
+  branch_id: string | null;
+  cashier_id: string | null;
+  table_id: string | null;
+  held: boolean | null;
+  held_by: string | null;
+  held_visibility: string | null;
+};
+
 @Injectable()
 export class InvoicesRepository extends ScopedRepository {
   constructor(
@@ -86,7 +102,11 @@ export class InvoicesRepository extends ScopedRepository {
     invoiceNumber?: { prefix: string; padding: number },
     // Runs INSIDE the same transaction, right after the sales entry is posted (ZATCA issuing).
     // If it throws, the whole sale rolls back.
-    afterPost?: (client: PoolClient, orderId: string, invoiceNo: string | null) => Promise<void>,
+    afterPost?: (
+      client: PoolClient,
+      orderId: string,
+      invoiceNo: string | null,
+    ) => Promise<void>,
   ): Promise<{
     id: string;
     invoice_no: string | null;
@@ -101,7 +121,12 @@ export class InvoicesRepository extends ScopedRepository {
             ? 'SELECT fn_next_invoice_no($1, $2, $3, $4) AS no'
             : 'SELECT fn_next_invoice_no($1, $2, $3) AS no',
           tenant.isolated
-            ? [tenant.tenantId, invoiceNumber.prefix, invoiceNumber.padding, orderPayload.branch_id]
+            ? [
+                tenant.tenantId,
+                invoiceNumber.prefix,
+                invoiceNumber.padding,
+                orderPayload.branch_id,
+              ]
             : [tenant.tenantId, invoiceNumber.prefix, invoiceNumber.padding],
         );
         invoiceNo = n.rows[0].no;
@@ -356,6 +381,103 @@ export class InvoicesRepository extends ScopedRepository {
     return query;
   }
 
+  /**
+   * Narrows a list to what the viewer may see (mirror of InvoiceViewScopeService.canView).
+   * Every interpolated value is a validated UUID (listFilter rejects anything else).
+   *
+   * The whole visibility rule is ONE PostgREST logic tree sent as a single `or` parameter, so
+   * nothing depends on how repeated `or` parameters combine; the other mandatory condition
+   * (`alsoRequire`) is placed INSIDE that same tree with an explicit `and(...)`. The tenant is a
+   * separate top-level `eq` and can never be widened by an OR.
+   *
+   *   an ordinary order : held = false  AND the usual scope (owner / view.all|branch / table)
+   *   a parked cart     : held = true   AND the branch scope AND (shared OR parked by me)
+   */
+  private applyViewFilter<Q>(
+    base: Q,
+    f: InvoiceListFilter,
+    me: string,
+    alsoRequire?: string,
+    pinnedBranchId?: string | null,
+  ): Q {
+    const query = base as unknown as ViewQuery;
+    if (f.kind === 'deny')
+      return query.eq(
+        'id',
+        '00000000-0000-0000-0000-000000000000',
+      ) as unknown as Q;
+
+    // The query already carries a top-level `branch_id = X` (the requested / context branch). When the
+    // scope's own branch is that same X, every `branch_id = X` / `branch_id IS NULL OR ...` test inside
+    // the visibility tree is already decided by that top-level condition (X is true, `is null` is
+    // false), so it is dropped: logically identical, and it lets PostgreSQL keep using the ordered
+    // (tenant, branch, created_at) index even with a generic (prepared-statement) plan.
+    // Any other case keeps the full, unsimplified tree.
+    const pinned = pinnedBranchId != null && pinnedBranchId === f.branchId;
+
+    const branchScope = (): string | null => {
+      if (f.branchId === null) return null;
+      if (pinned) return null; // implied by the top-level branch condition
+      if (!f.ownBranchless) return `branch_id.eq.${f.branchId}`;
+      return `or(branch_id.eq.${f.branchId},and(branch_id.is.null,cashier_id.eq.${me}))`;
+    };
+
+    let ordinary: string | null;
+    if (f.wholeScope) ordinary = branchScope();
+    else {
+      const parts: string[] = [];
+      if (f.branchId === null) parts.push(`cashier_id.eq.${me}`);
+      else if (pinned) parts.push(`cashier_id.eq.${me}`);
+      else if (f.ownBranchless)
+        parts.push(
+          `and(cashier_id.eq.${me},or(branch_id.eq.${f.branchId},branch_id.is.null))`,
+        );
+      else parts.push(`and(cashier_id.eq.${me},branch_id.eq.${f.branchId})`);
+      if (f.tableBranchId) {
+        if (!pinned)
+          parts.push(
+            `and(table_id.not.is.null,branch_id.eq.${f.tableBranchId})`,
+          );
+        else if (f.tableBranchId === pinnedBranchId)
+          parts.push('table_id.not.is.null');
+        // else: a table of another branch than the pinned one can never match -> no alternative
+      }
+      ordinary = parts.length === 1 ? parts[0] : `or(${parts.join(',')})`;
+    }
+
+    const ordinaryAlt = ordinary
+      ? `and(held.is.false,${ordinary})`
+      : 'held.is.false';
+    const heldParts = [
+      'held.is.true',
+      branchScope(),
+      `or(held_visibility.eq.all_cashiers,held_by.eq.${me})`,
+    ].filter((p): p is string => p !== null);
+    const heldAlt = `and(${heldParts.join(',')})`;
+
+    const alternatives = `${ordinaryAlt},${heldAlt}`;
+    return query.or(
+      alsoRequire ? `and(${alsoRequire},or(${alternatives}))` : alternatives,
+    ) as unknown as Q;
+  }
+
+  /** The few order columns the view-scope decision needs (no financial data). */
+  async findViewRow(
+    tenant: TenantContext,
+    id: string,
+  ): Promise<ViewRow | null> {
+    let q = this.supabase
+      .from('orders')
+      .select(
+        'tenant_id, branch_id, cashier_id, table_id, held, held_by, held_visibility',
+      )
+      .eq('id', id);
+    if (tenant.tenantId) q = q.eq('tenant_id', tenant.tenantId);
+    const { data, error } = await q.maybeSingle<ViewRow>();
+    if (error) throw error;
+    return data;
+  }
+
   async findAll(
     tenant: TenantContext,
     branchId?: string,
@@ -363,6 +485,7 @@ export class InvoicesRepository extends ScopedRepository {
     dateTo?: string,
     pagination: PaginationDto = new PaginationDto(),
     status?: string,
+    view?: { filter: InvoiceListFilter; userId: string },
   ) {
     // الطلبات المعلقة المحذوفة (استُؤنفت في الكاشير أو حذفها المستخدم من شاشة
     // الطلبات المعلقة) تُعلَّم بـ deleted_at ويبقى status='pending' كما هو — بدون
@@ -370,11 +493,23 @@ export class InvoicesRepository extends ScopedRepository {
     // المكتملة التي نتجت عن استئنافها.
     let query = this.ordersQuery(tenant)
       .select(this.ORDER_SELECT)
-      .is('deleted_at', null)
-      // unfinished dine-in orders (open table) are not invoices
-      .or('table_id.is.null,status.neq.pending');
+      .is('deleted_at', null);
+
+    // unfinished dine-in orders (open table) are not invoices
+    const notOpenTable = 'or(table_id.is.null,status.neq.pending)';
+    if (!view) query = query.or('table_id.is.null,status.neq.pending');
 
     if (branchId) query = query.eq('branch_id', branchId);
+    // with a viewer, the open-table rule and the visibility rule travel in ONE `or` tree (see
+    // applyViewFilter) instead of two separate `or` parameters
+    if (view)
+      query = this.applyViewFilter(
+        query,
+        view.filter,
+        view.userId,
+        notOpenTable,
+        branchId || null,
+      );
     if (dateFrom) query = query.gte('created_at', dateFrom);
     if (dateTo) query = query.lte('created_at', dateTo + 'T23:59:59.999Z');
     if (status) query = query.eq('status', status);
@@ -462,7 +597,11 @@ export class InvoicesRepository extends ScopedRepository {
     branchId: string,
   ): Promise<{ prefix: string; padding: number }> {
     const [{ data: tenantRow }, { data: branchRow }] = await Promise.all([
-      this.supabase.from('tenants').select('invoice_template').eq('id', tenantId).maybeSingle(),
+      this.supabase
+        .from('tenants')
+        .select('invoice_template')
+        .eq('id', tenantId)
+        .maybeSingle(),
       this.supabase
         .from('branches')
         .select('invoice_template')
@@ -521,7 +660,11 @@ export class InvoicesRepository extends ScopedRepository {
       .eq('id', id)
       .eq('tenant_id', tenant.tenantId)
       .is('deleted_at', null)
-      .match(tenant.isolated && tenant.branchId ? { branch_id: tenant.branchId } : {})
+      .match(
+        tenant.isolated && tenant.branchId
+          ? { branch_id: tenant.branchId }
+          : {},
+      )
       .select('id, notes')
       .maybeSingle();
     if (error) throw error;

@@ -82,17 +82,10 @@ function buildZatcaBuyer(
   };
 }
 
-const INVOICES_LIST_TTL = 240; // 4 minutes
-const invoicesListCacheKey = (
-  tenantId: string,
-  branchId: string | undefined,
-  dateFrom: string | undefined,
-  dateTo: string | undefined,
-  status: string | undefined,
-  page: number,
-  perPage: number,
-) =>
-  `invoices:list:tenant:${tenantId}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}`;
+import {
+  InvoiceViewScopeService,
+  InvoiceViewer,
+} from '../../core/security/invoice-view-scope';
 
 @Injectable()
 export class InvoicesService {
@@ -122,7 +115,37 @@ export class InvoicesService {
     private readonly packagingLevelsRepo: ItemPackagingLevelsRepository,
     private readonly zatca: ZatcaService,
     @Optional() private readonly branchRefs?: BranchReferenceValidator,
+    // Fail closed: without the scope service every read/cancel/note is refused (404).
+    @Optional() private readonly viewScope?: InvoiceViewScopeService,
   ) {}
+
+  private async loadViewRow(tenant: TenantContext, id: string) {
+    try {
+      return await this.repo.findViewRow(tenant, id);
+    } catch {
+      return null; // fail closed: an unreadable order is a 404
+    }
+  }
+
+  /**
+   * Invoice view scope (S2): 404 - identical to "not found" - unless the viewer may see the order.
+   * Runs BEFORE any read of invoice data or any state change.
+   */
+  private async assertCanView(
+    tenant: TenantContext,
+    id: string,
+    viewer: InvoiceViewer,
+    notFound = 'Invoice not found',
+  ): Promise<void> {
+    const row = await this.loadViewRow(tenant, id);
+    if (
+      !row ||
+      !this.viewScope ||
+      !(await this.viewScope.canView(viewer, row, 'invoice'))
+    ) {
+      throw new NotFoundException(notFound);
+    }
+  }
 
   /** Best-effort compensation when order creation fails after redemptions. */
   private async rollbackRedemptions(
@@ -257,7 +280,13 @@ export class InvoicesService {
         : Promise.resolve(null),
       tenant.tenantId
         ? this.tenantsRepo.getTaxConfig(tenant.tenantId)
-        : Promise.resolve({ tax_rate: 0, tax_inclusive_pricing: false, tax_category: 'S' as const, tax_exemption_reason_code: null, tax_exemption_reason: null }),
+        : Promise.resolve({
+            tax_rate: 0,
+            tax_inclusive_pricing: false,
+            tax_category: 'S' as const,
+            tax_exemption_reason_code: null,
+            tax_exemption_reason: null,
+          }),
       this.loyaltyService.getSettings(tenant.tenantId),
     ]);
     const taxRate = taxConfig.tax_rate;
@@ -520,8 +549,11 @@ export class InvoicesService {
         }
         // Items with variants (size/colour): the customer's variant is
         // required so the right stock row is deducted.
-        let variant: { id: string; name: string; price_adjustment: number } | null =
-          null;
+        let variant: {
+          id: string;
+          name: string;
+          price_adjustment: number;
+        } | null = null;
         if (basic.has_variants || basic.variants.length > 0) {
           const chosen = dto.free_item_variants?.find(
             (c) =>
@@ -533,7 +565,8 @@ export class InvoicesService {
               `Choose a variant for free item ${basic.name}`,
             );
           }
-          variant = basic.variants.find((v) => v.id === chosen.variant_id) ?? null;
+          variant =
+            basic.variants.find((v) => v.id === chosen.variant_id) ?? null;
           if (!variant) {
             throw new BadRequestException(
               `Variant ${chosen.variant_id} is not an active variant of ${basic.name}`,
@@ -827,7 +860,9 @@ export class InvoicesService {
                     name: item.item_name,
                     quantity: item.quantity,
                     unit_price: item.unit_price,
-                    total: parseFloat((item.unit_price * item.quantity).toFixed(2)),
+                    total: parseFloat(
+                      (item.unit_price * item.quantity).toFixed(2),
+                    ),
                   })),
                   discount: built.discount_amount,
                   total: built.total,
@@ -1381,43 +1416,45 @@ export class InvoicesService {
     page?: string,
     perPage?: string,
     status?: string,
+    viewer?: InvoiceViewer,
   ) {
     // under branch isolation the list is ALWAYS the context branch
     if (tenant.isolated && tenant.branchId) branchId = tenant.branchId;
     const pagination = new PaginationDto(page, perPage);
-    const cacheKey = invoicesListCacheKey(
-      tenant.tenantId,
-      branchId,
-      dateFrom,
-      dateTo,
-      status,
-      pagination.page,
-      pagination.perPage,
-    );
-
-    const cached =
-      await this.cache.get<Awaited<ReturnType<InvoicesRepository['findAll']>>>(
-        cacheKey,
-      );
-    if (cached) return cached;
-
-    const data = await this.repo.findAll(
+    // S2: the list only ever contains what the viewer may open (fails closed: no viewer/scope => empty)
+    const filter =
+      viewer && this.viewScope
+        ? await this.viewScope.listFilter(viewer, branchId)
+        : ({ kind: 'deny' } as const);
+    if (filter.kind === 'deny') return [];
+    // Database is the source of truth: the list is NEVER served from the cache, so what a viewer
+    // may see is decided by the visibility filter on every request (cache is not an authorization
+    // boundary, and a Redis outage can neither leak nor block anything here).
+    return this.repo.findAll(
       tenant,
       branchId,
       dateFrom,
       dateTo,
       pagination,
       status,
+      {
+        filter,
+        userId: viewer.userId,
+      },
     );
-    await this.cache.set(cacheKey, data, INVOICES_LIST_TTL);
-    return data;
   }
 
   private async invalidateList(tenantId: string): Promise<void> {
     await this.cache.delByPrefix(`invoices:list:tenant:${tenantId}:`);
   }
 
-  async findById(tenant: TenantContext, id: string) {
+  async findById(tenant: TenantContext, id: string, viewer: InvoiceViewer) {
+    await this.assertCanView(tenant, id, viewer);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- same untyped repository result findById always returned
+    return this.loadInvoice(tenant, id);
+  }
+
+  private async loadInvoice(tenant: TenantContext, id: string) {
     const invoice = await this.repo.findById(tenant, id);
     if (!invoice) throw new NotFoundException('Invoice not found');
     return invoice;
@@ -1432,8 +1469,10 @@ export class InvoicesService {
     actorRole: string,
     ip: string,
     device: string,
+    viewer: InvoiceViewer,
   ) {
-    const before = await this.findById(tenant, id);
+    await this.assertCanView(tenant, id, viewer);
+    const before = await this.loadInvoice(tenant, id);
     const newNote = note.trim() === '' ? null : note.trim();
     const updated = await this.repo.updateNote(tenant, id, newNote);
     if (!updated) throw new NotFoundException('Invoice not found');
@@ -1466,8 +1505,10 @@ export class InvoicesService {
     actorRole: string,
     ip: string,
     device: string,
+    viewer: InvoiceViewer,
   ) {
-    const before = await this.findById(tenant, id);
+    await this.assertCanView(tenant, id, viewer);
+    const before = await this.loadInvoice(tenant, id);
 
     if (before.status === 'cancelled') {
       throw new BadRequestException('Invoice already cancelled');
@@ -1514,9 +1555,13 @@ export class InvoicesService {
 
     // ZATCA: a cancelled sale that has a signed document gets its credit note (off unless ZATCA_ENABLED).
     if (this.zatca.enabled) {
-      await this.zatca.issueCreditNote(tenant, id, dto.reason ?? 'cancelled').catch((err) => {
-        this.logger.error(`ZATCA credit note failed for cancelled invoice ${id}: ${err?.message ?? err}`);
-      });
+      await this.zatca
+        .issueCreditNote(tenant, id, dto.reason ?? 'cancelled')
+        .catch((err) => {
+          this.logger.error(
+            `ZATCA credit note failed for cancelled invoice ${id}: ${err?.message ?? err}`,
+          );
+        });
     }
 
     // يعكس أي خصم مخزون تم فعليًا عند البيع (لا شيء إن لم يُخصَم أصلًا) — best-effort أيضًا
@@ -1633,7 +1678,15 @@ export class InvoicesService {
     return this.repo.findHeldOrders(tenant, branchId, actorId);
   }
 
-  async getHeldOrder(tenant: TenantContext, id: string) {
+  async getHeldOrder(tenant: TenantContext, id: string, viewer: InvoiceViewer) {
+    const row = await this.loadViewRow(tenant, id);
+    if (
+      !row ||
+      !this.viewScope ||
+      !(await this.viewScope.canViewHeld(viewer, row))
+    ) {
+      throw new NotFoundException('Held order not found');
+    }
     const order = await this.repo.findById(tenant, id);
     if (!order || !(order as { held?: boolean }).held) {
       throw new NotFoundException('Held order not found');

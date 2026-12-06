@@ -13,6 +13,13 @@ import { EffectiveRole } from '../../core/pricing/effective-role.resolver';
 // can focus purely on Price Resolution integration behavior — the write
 // path (repo.create / insertItems / createWithItemsPooled) is asserted via
 // jest.fn() call inspection rather than a real DB.
+const VIEWER = {
+  tenantId: 't1',
+  userId: 'u1',
+  user: { sub: 'u1' } as never,
+  isolatedBranchId: null,
+};
+
 function buildService(overrides: {
   resolvePrice: jest.Mock;
   pooledWritesEnabled: boolean;
@@ -26,6 +33,12 @@ function buildService(overrides: {
     getInvoiceNumberFormat: jest.fn().mockResolvedValue({ prefix: 'INV-', padding: 6 }),
     getBranchDefaultWarehouse: jest.fn().mockResolvedValue(null),
     // M184
+    findViewRow: jest.fn().mockResolvedValue({
+      tenant_id: 't1',
+      branch_id: 'b1',
+      cashier_id: 'u1',
+      table_id: null,
+    }),
     findById: jest
       .fn()
       .mockResolvedValue({ id: 'order-1', status: 'completed', total: 100 }),
@@ -81,6 +94,8 @@ function buildService(overrides: {
     } as any, // rewardRedemptionService
     {} as any, // packagingLevelsRepo (unused — no packaging_level_id in these tests)
     { enabled: false } as any, // zatca
+    undefined, // branchRefs
+    { canView: jest.fn().mockResolvedValue(true) } as never, // viewScope (allow-all: scope rules are covered in invoice-view-scope specs)
   );
 
   return { service, repo, priceResolutionService };
@@ -823,6 +838,7 @@ describe('InvoicesService.create — D01-M7 Price Resolution integration', () =>
         'owner',
         '1.2.3.4',
         'device',
+        VIEWER,
       );
 
       // Phase 3a: the cancellation reason is now persisted on the order.
@@ -850,6 +866,7 @@ describe('InvoicesService.create — D01-M7 Price Resolution integration', () =>
         'owner',
         '1.2.3.4',
         'device',
+        VIEWER,
       );
 
       expect(repo.cancel).toHaveBeenCalledWith(
@@ -878,6 +895,7 @@ describe('InvoicesService.create — D01-M7 Price Resolution integration', () =>
           'owner',
           '1.2.3.4',
           'device',
+          VIEWER,
         ),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(repo.cancelPooled).not.toHaveBeenCalled();
@@ -905,6 +923,7 @@ describe('InvoicesService.create — D01-M7 Price Resolution integration', () =>
           'owner',
           '1.2.3.4',
           'device',
+          VIEWER,
         ),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(repo.cancelPooled).not.toHaveBeenCalled();

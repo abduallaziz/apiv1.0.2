@@ -79,8 +79,16 @@ function build(opts: {
     { getSettings: jest.fn().mockResolvedValue({ enabled: false }) } as any,
     {} as any,
     {
+      findViewRow: jest.fn().mockResolvedValue({
+        tenant_id: 't1',
+        branch_id: 'b1',
+        cashier_id: 'u1',
+        table_id: null,
+      }),
       findById: jest.fn().mockResolvedValue({ id: 'c1' }),
-      findByIdUnrestricted: jest.fn().mockResolvedValue({ id: 'c1', loyalty_points: 0 }),
+      findByIdUnrestricted: jest
+        .fn()
+        .mockResolvedValue({ id: 'c1', loyalty_points: 0 }),
       recordBranchActivity: jest.fn().mockResolvedValue(undefined),
     } as any,
     { notify: jest.fn().mockResolvedValue(undefined) } as any,
@@ -100,6 +108,8 @@ function build(opts: {
     rewards as any,
     {} as any,
     { enabled: false } as any, // zatca
+    undefined, // branchRefs
+    { canView: jest.fn().mockResolvedValue(true) } as never, // viewScope (allow-all: scope rules are covered in invoice-view-scope specs)
   );
   return { service, repo, rewards };
 }
