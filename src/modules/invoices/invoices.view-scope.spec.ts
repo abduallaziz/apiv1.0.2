@@ -106,6 +106,12 @@ function buildInvoices(
     cancelPooled: jest.fn().mockResolvedValue({ id: 'o1' }),
     updateNote: jest.fn().mockResolvedValue({ id: 'o1' }),
     reverseSaleStockDeduction: jest.fn().mockResolvedValue(undefined),
+    create: jest.fn().mockResolvedValue({ id: 'h1' }),
+    insertItems: jest.fn().mockResolvedValue(undefined),
+    updateHeldVisibility: jest
+      .fn()
+      .mockResolvedValue({ id: 'h1', held_visibility: 'self' }),
+    cancelHeldOrder: jest.fn().mockResolvedValue({ id: 'h1', branch_id: B1 }),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const cacheStore = new Map<string, unknown>();
@@ -115,7 +121,12 @@ function buildInvoices(
       cacheStore.set(k, v);
       return Promise.resolve();
     }),
-    delByPrefix: jest.fn().mockResolvedValue(undefined),
+    // a real prefix delete, so a test can prove a stale page is really gone
+    delByPrefix: jest.fn((prefix: string) => {
+      for (const k of [...cacheStore.keys()])
+        if (k.startsWith(prefix)) cacheStore.delete(k);
+      return Promise.resolve();
+    }),
   };
   const config = { get: jest.fn().mockReturnValue(false) };
   const service = new InvoicesService(
@@ -727,6 +738,29 @@ describe('returns: GET / preview / create', () => {
     );
   });
 
+  it("a colleague's private parked cart cannot be returned or previewed, whatever the role; nothing is computed", async () => {
+    const privateCart = {
+      ...colleague,
+      held: true,
+      held_by: OTHER,
+      held_visibility: 'self',
+    };
+    for (const v of [
+      viewerOf('manager', B1),
+      viewerOf('owner', B1),
+      viewerOf('owner', null),
+    ]) {
+      const { service, repo, audit, cache } = buildReturns(privateCart);
+      await thrown(service.getForOrder(RT, 'o1', v));
+      await thrown(service.preview(RT, 'o1', DTO, ME, v));
+      await thrown(service.create(RT, 'o1', DTO, ME, 'owner', 'ip', 'dev', v));
+      expect(repo.getOrderReturnInfo).not.toHaveBeenCalled();
+      expect(repo.callCreate).not.toHaveBeenCalled();
+      expect(audit.log).not.toHaveBeenCalled();
+      expect(cache.delByPrefix).not.toHaveBeenCalled();
+    }
+  });
+
   it('a manager of another branch cannot return or preview; no scope service means no access', async () => {
     const foreign = buildReturns(otherBranch);
     await thrown(
@@ -736,5 +770,250 @@ describe('returns: GET / preview / create', () => {
     const none = buildReturns(ours, null);
     await thrown(none.service.getForOrder(RT, 'o1', viewerOf('owner', null)));
     expect(none.repo.getOrderReturnInfo).not.toHaveBeenCalled();
+  });
+});
+
+describe('parked carts (held orders): one privacy rule on GET /invoices/:id, GET /invoices/held/:id and every action', () => {
+  const heldBase = {
+    ...colleague,
+    held: true,
+    held_by: OTHER,
+    held_visibility: 'self',
+  };
+  const privateOfColleague = heldBase;
+  const sharedOfColleague = { ...heldBase, held_visibility: 'all_cashiers' };
+  const mine = { ...ours, held: true, held_by: ME, held_visibility: 'self' };
+
+  // every role the owner named: cashier, manager (view.branch), owner (view.all), restricted or central
+  const VIEWERS: Array<[string, InvoiceViewer]> = [
+    ['restricted cashier', viewerOf('cashier', B1)],
+    ['restricted manager (view.branch)', viewerOf('manager', B1)],
+    ['restricted owner (view.all)', viewerOf('owner', B1)],
+    ['central manager (view.branch)', viewerOf('manager', null)],
+    ['central owner (view.all)', viewerOf('owner', null)],
+  ];
+
+  it.each(VIEWERS)(
+    '%s cannot open a colleague private cart: 404, identical to a missing one, no data read',
+    async (_n, v) => {
+      const denied = buildInvoices(privateOfColleague);
+      const a = await thrown(denied.service.findById(TENANT, 'o1', v));
+      const held = await thrown(denied.service.getHeldOrder(TENANT, 'o1', v));
+      expect(denied.repo.findById).not.toHaveBeenCalled();
+      const missing = buildInvoices(null);
+      const b = await thrown(missing.service.findById(TENANT, 'o1', v));
+      expect(a).toBeInstanceOf(NotFoundException);
+      expect(a.getStatus()).toBe(b.getStatus());
+      expect(a.getResponse()).toEqual(b.getResponse());
+      expect(held).toBeInstanceOf(NotFoundException);
+    },
+  );
+
+  it('the holder sees their own private cart on both routes', async () => {
+    const v = viewerOf('cashier', B1);
+    expect(
+      await buildInvoices(mine).service.findById(TENANT, 'o1', v),
+    ).toBeTruthy();
+    expect(
+      await buildInvoices(mine).service.getHeldOrder(TENANT, 'o1', v),
+    ).toBeTruthy();
+  });
+
+  it.each(VIEWERS)(
+    'a shared cart of a colleague is served to %s inside the branch scope, on both routes',
+    async (_n, v) => {
+      expect(
+        await buildInvoices(sharedOfColleague).service.findById(
+          TENANT,
+          'o1',
+          v,
+        ),
+      ).toBeTruthy();
+      expect(
+        await buildInvoices(sharedOfColleague).service.getHeldOrder(
+          TENANT,
+          'o1',
+          v,
+        ),
+      ).toBeTruthy();
+    },
+  );
+
+  it('a shared cart of another branch stays hidden from restricted users; another tenant from everyone', async () => {
+    const foreign = { ...sharedOfColleague, branch_id: B2 };
+    for (const v of [
+      viewerOf('cashier', B1),
+      viewerOf('manager', B1),
+      viewerOf('owner', B1),
+    ]) {
+      expect(
+        await thrown(buildInvoices(foreign).service.findById(TENANT, 'o1', v)),
+      ).toBeInstanceOf(NotFoundException);
+      expect(
+        await thrown(
+          buildInvoices(foreign).service.getHeldOrder(TENANT, 'o1', v),
+        ),
+      ).toBeInstanceOf(NotFoundException);
+    }
+    const otherTenantCart = { ...sharedOfColleague, tenant_id: 'ten-2' };
+    expect(
+      await thrown(
+        buildInvoices(otherTenantCart).service.findById(
+          TENANT,
+          'o1',
+          viewerOf('owner', null),
+        ),
+      ),
+    ).toBeInstanceOf(NotFoundException);
+  });
+
+  it.each([
+    ['private of colleague', privateOfColleague],
+    ['shared of colleague', sharedOfColleague],
+    ['mine', mine],
+    ['private of colleague, other branch', { ...heldBase, branch_id: B2 }],
+    ['legacy cart without a branch', { ...heldBase, branch_id: null }],
+  ] as Array<[string, Record<string, unknown>]>)(
+    'GET /invoices/:id and GET /invoices/held/:id answer the same for %s, for every viewer',
+    async (_n, row) => {
+      for (const [, v] of VIEWERS) {
+        const byId = await buildInvoices(row)
+          .service.findById(TENANT, 'o1', v)
+          .then(
+            () => true,
+            () => false,
+          );
+        const byHeld = await buildInvoices(row)
+          .service.getHeldOrder(TENANT, 'o1', v)
+          .then(
+            () => true,
+            () => false,
+          );
+        expect(byId).toBe(byHeld);
+      }
+    },
+  );
+
+  it('cancel and note on someone else private cart do nothing: no write, no audit, no stock, no cache flush', async () => {
+    const dto = { reason: 'r' } as never;
+    for (const [, v] of VIEWERS) {
+      const { service, repo, audit, cache } = buildInvoices(privateOfColleague);
+      await thrown(
+        service.cancel(TENANT, 'o1', dto, ME, 'owner', 'ip', 'dev', v),
+      );
+      await thrown(
+        service.updateNote(TENANT, 'o1', 'x', ME, 'owner', 'ip', 'dev', v),
+      );
+      expect(repo.countReturns).not.toHaveBeenCalled();
+      expect(repo.cancel).not.toHaveBeenCalled();
+      expect(repo.cancelPooled).not.toHaveBeenCalled();
+      expect(repo.reverseSaleStockDeduction).not.toHaveBeenCalled();
+      expect(repo.updateNote).not.toHaveBeenCalled();
+      expect(audit.log).not.toHaveBeenCalled();
+      expect(cache.delByPrefix).not.toHaveBeenCalled();
+    }
+  });
+
+  it('an allowed cancel of the holder own cart runs the unchanged financial path', async () => {
+    const { service, repo, audit } = buildInvoices(mine);
+    const res = await service.cancel(
+      TENANT,
+      'o1',
+      { reason: 'r' },
+      ME,
+      'manager',
+      'ip',
+      'dev',
+      viewerOf('manager', B1),
+    );
+    expect(res).toEqual({ id: 'o1', status: 'cancelled' });
+    expect(repo.cancel).toHaveBeenCalledWith(TENANT, 'o1', ME, 'r');
+    expect(repo.reverseSaleStockDeduction).toHaveBeenCalledWith(T, 'o1', ME);
+    expect(audit.log).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'invoice.cancel' }),
+    );
+  });
+});
+
+describe('invoice list cache around parked carts', () => {
+  const PREFIX = `invoices:list:tenant:${T}:`;
+  const colleagueView = viewerOf('cashier', B1, U_B);
+  const list = (s: InvoicesService) =>
+    s.findAll(
+      TENANT,
+      B1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      colleagueView,
+    );
+
+  it('switching a cart from shared to private empties every cached page at once, with no stale leak', async () => {
+    const { service, repo, cache } = buildInvoices(null);
+    let visibility = 'all_cashiers';
+    // what the database would answer for the colleague: the cart only while it is shared
+    repo.findAll.mockImplementation(() =>
+      Promise.resolve(visibility === 'all_cashiers' ? [{ id: 'h1' }] : []),
+    );
+    repo.updateHeldVisibility.mockImplementation(
+      (_t: unknown, _id: string, v: string) => {
+        visibility = v;
+        return Promise.resolve({ id: 'h1', held_visibility: v });
+      },
+    );
+
+    expect(await list(service)).toEqual([{ id: 'h1' }]);
+    expect(await list(service)).toEqual([{ id: 'h1' }]); // served from cache
+    expect(repo.findAll).toHaveBeenCalledTimes(1);
+
+    await service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
+    expect(cache.delByPrefix).toHaveBeenCalledWith(PREFIX);
+
+    expect(await list(service)).toEqual([]); // not the stored page
+    expect(repo.findAll).toHaveBeenCalledTimes(2);
+  });
+
+  it('parking a cart and cancelling a parked cart also flush the cached pages', async () => {
+    const { service, cache } = buildInvoices(null);
+    await service.holdOrder(
+      TENANT,
+      {
+        branch_id: B1,
+        items: [{ item_id: 'i1', item_name: 'x', quantity: 1, unit_price: 5 }],
+      },
+      ME,
+      'cashier',
+    );
+    expect(cache.delByPrefix).toHaveBeenCalledWith(PREFIX);
+    cache.delByPrefix.mockClear();
+    await service.cancelHeldOrder(TENANT, 'h1', ME, 'cashier');
+    expect(cache.delByPrefix).toHaveBeenCalledWith(PREFIX);
+  });
+
+  it('a private cart is never served from one user cached page to another', async () => {
+    const { service, repo } = buildInvoices(null);
+    await service.findAll(
+      TENANT,
+      B1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      viewerOf('cashier', B1, U_A),
+    );
+    await service.findAll(
+      TENANT,
+      B1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      viewerOf('cashier', B1, U_B),
+    );
+    expect(repo.findAll).toHaveBeenCalledTimes(2);
   });
 });

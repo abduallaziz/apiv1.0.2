@@ -82,7 +82,7 @@ export class PrintRepository {
     const { data, error } = await this.supabase
       .from('orders')
       .select(
-        'id, tenant_id, invoice_no, branch_id, cashier_id, customer_id, table_id, status, subtotal, discount, tax, total, payment_method, cash_amount, card_amount, notes, created_at',
+        'id, tenant_id, invoice_no, branch_id, cashier_id, customer_id, table_id, status, subtotal, discount, tax, total, payment_method, cash_amount, card_amount, notes, created_at, held, held_by, held_visibility',
       )
       .eq('tenant_id', tenantId)
       .eq('id', orderId)

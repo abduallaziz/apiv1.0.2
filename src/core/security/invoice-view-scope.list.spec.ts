@@ -24,6 +24,10 @@ type Row = {
   branch_id: string | null;
   cashier_id: string;
   table_id: string | null;
+  status: string;
+  held: boolean;
+  held_by: string | null;
+  held_visibility: string | null;
 };
 
 function splitTop(expr: string): string[] {
@@ -51,9 +55,15 @@ function evalExpr(expr: string, row: Row): boolean {
   const m = /^([a-z_]+)\.(.+)$/.exec(expr);
   if (!m) throw new Error(`unparsable filter: ${expr}`);
   const v = (row as unknown as Record<string, unknown>)[m[1]];
+  // the textual form PostgREST compares against: strings as they are, booleans as true/false
+  const text =
+    typeof v === 'string' ? v : typeof v === 'boolean' ? String(v) : null;
+  if (m[2] === 'is.true') return v === true;
+  if (m[2] === 'is.false') return v === false;
   if (m[2] === 'is.null') return v === null;
   if (m[2] === 'not.is.null') return v !== null;
-  if (m[2].startsWith('eq.')) return v === m[2].slice(3);
+  if (m[2].startsWith('eq.')) return text === m[2].slice(3);
+  if (m[2].startsWith('neq.')) return text !== m[2].slice(4);
   throw new Error(`unsupported operator: ${expr}`);
 }
 
@@ -132,6 +142,24 @@ for (const branch of [B1, B2, null])
         branch_id: branch,
         cashier_id: cashier,
         table_id: table,
+        status: 'completed',
+        held: false,
+        held_by: null,
+        held_visibility: null,
+      });
+// parked carts: every branch x holder x visibility (a hold is a pending order without a table)
+for (const branch of [B1, B2, null])
+  for (const holder of [ME, OTHER])
+    for (const visibility of ['self', 'all_cashiers'])
+      ROWS.push({
+        id: `held-${branch}-${holder}-${visibility}`,
+        branch_id: branch,
+        cashier_id: holder,
+        table_id: null,
+        status: 'pending',
+        held: true,
+        held_by: holder,
+        held_visibility: visibility,
       });
 
 const GRANTS = {
@@ -214,6 +242,8 @@ const CASES: Case[] = [
 
 describe('invoice list filter matches canView exactly', () => {
   const repo = new InvoicesRepository({} as never, {} as never);
+  // exactly how InvoicesRepository.findAll calls it: the open-table rule rides inside the same tree
+  const OPEN_TABLE_RULE = 'or(table_id.is.null,status.neq.pending)';
   const apply = (q: FakeQuery, f: InvoiceListFilter, me: string) =>
     (
       repo as unknown as {
@@ -221,9 +251,10 @@ describe('invoice list filter matches canView exactly', () => {
           q: FakeQuery,
           f: InvoiceListFilter,
           me: string,
+          alsoRequire?: string,
         ) => FakeQuery;
       }
-    ).applyViewFilter(q, f, me);
+    ).applyViewFilter(q, f, me, OPEN_TABLE_RULE);
 
   it.each(CASES)('$name', async ({ v, shift, requested }) => {
     const svc = build(GRANTS, shift);
@@ -263,8 +294,68 @@ describe('invoice list filter matches canView exactly', () => {
     const v = viewer('owner', ME, B1);
     const f = await failing.listFilter(v, null);
     const rows = apply(new FakeQuery(), f, ME).run(ROWS);
-    expect(rows.every((r) => r.cashier_id === ME)).toBe(true);
+    // only the viewer's own rows - plus carts parked as shared inside their own branch (that rule
+    // needs no permission at all); never someone else's private cart, never another branch
+    expect(
+      rows.every(
+        (r) =>
+          r.cashier_id === ME ||
+          (r.held &&
+            r.held_visibility === 'all_cashiers' &&
+            r.branch_id === B1),
+      ),
+    ).toBe(true);
     expect(rows.some((r) => r.branch_id === B2)).toBe(false);
+    expect(
+      rows.some(
+        (r) => r.held && r.held_by === OTHER && r.held_visibility === 'self',
+      ),
+    ).toBe(false);
+  });
+
+  it('view.all, view.branch and the owner role never lift the privacy of a private parked cart', async () => {
+    for (const [role, branch] of [
+      ['owner', null],
+      ['owner', B1],
+      ['manager', null],
+      ['manager', B1],
+    ] as const) {
+      const svc = build(GRANTS, null);
+      const v = viewer(role, ME, branch);
+      const f = await svc.listFilter(v, null);
+      const rows = apply(new FakeQuery(), f, ME).run(ROWS);
+      expect(
+        rows.some(
+          (r) => r.held && r.held_visibility === 'self' && r.held_by === OTHER,
+        ),
+      ).toBe(false);
+      // ...while their own private cart and a colleague's shared cart (their scope) stay visible
+      expect(rows.some((r) => r.held && r.held_by === ME)).toBe(true);
+      expect(
+        rows.some(
+          (r) =>
+            r.held &&
+            r.held_by === OTHER &&
+            r.held_visibility === 'all_cashiers',
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('the three read routes agree: a held row is judged by the same rule everywhere', async () => {
+    const svc = build(GRANTS, null);
+    for (const [role, branch] of [
+      ['cashier', B1],
+      ['manager', B1],
+      ['owner', null],
+    ] as const) {
+      const v = viewer(role, ME, branch);
+      for (const r of ROWS.filter((x) => x.held)) {
+        expect(await svc.canView(v, r, 'invoice')).toBe(
+          await svc.canViewHeld(v, r),
+        );
+      }
+    }
   });
 
   it('rejects anything that is not a UUID before it reaches a filter string', async () => {
@@ -337,5 +428,104 @@ describe('held orders (canViewHeld)', () => {
       ),
     ).toBe(false);
     expect(await svc.canViewHeld(viewer('owner', ME, null), null)).toBe(false);
+  });
+});
+
+describe('the real list query: one explicit PostgREST logic tree', () => {
+  const calls: Array<[string, unknown[]]> = [];
+  const stub = (() => {
+    const handler: ProxyHandler<object> = {
+      get: (_t, prop: string) => {
+        if (prop === 'then') return undefined;
+        return (...args: unknown[]) => {
+          calls.push([prop, args]);
+          if (prop === 'range')
+            return Promise.resolve({ data: [], error: null });
+          return proxy;
+        };
+      },
+    };
+    const proxy: unknown = new Proxy({}, handler);
+    return { from: () => proxy };
+  })();
+  const repo = new InvoicesRepository(stub as never, {} as never);
+
+  const balanced = (s: string) => {
+    let d = 0;
+    for (const ch of s) {
+      if (ch === '(') d++;
+      if (ch === ')') d--;
+      if (d < 0) return false;
+    }
+    return d === 0;
+  };
+
+  it('sends exactly ONE `or` parameter that carries the open-table rule and the visibility rule, next to a separate tenant eq', async () => {
+    calls.length = 0;
+    const svc = build(GRANTS, null);
+    const v = viewer('cashier', ME, B1);
+    const filter = await svc.listFilter(v, B1);
+    await repo.findAll(
+      { tenantId: T, branchId: B1, isolated: false },
+      B1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { filter, userId: ME },
+    );
+    const ors = calls.filter(([m]) => m === 'or');
+    expect(ors).toHaveLength(1); // never two `or` parameters left to combine by chance
+    const expr = ors[0][1][0] as string;
+    expect(
+      expr.startsWith('and(or(table_id.is.null,status.neq.pending),or('),
+    ).toBe(true);
+    expect(balanced(expr)).toBe(true);
+    expect(expr).toContain('held.is.false');
+    expect(expr).toContain('held.is.true');
+    // the tenant is its own top-level condition, never inside the OR
+    expect(
+      calls.some(([m, a]) => m === 'eq' && a[0] === 'tenant_id' && a[1] === T),
+    ).toBe(true);
+    expect(expr).not.toContain('tenant_id');
+  });
+
+  it('every shape the filter can take yields a balanced tree whose alternatives are all closed', async () => {
+    for (const c of CASES) {
+      calls.length = 0;
+      const filter = await build(GRANTS, c.shift).listFilter(
+        c.v,
+        c.requested ?? null,
+      );
+      if (filter.kind === 'deny') continue;
+      (
+        repo as unknown as {
+          applyViewFilter: (
+            q: unknown,
+            f: InvoiceListFilter,
+            me: string,
+            also?: string,
+          ) => unknown;
+        }
+      ).applyViewFilter(
+        new Proxy(
+          {},
+          {
+            get:
+              () =>
+              (...a: unknown[]) => {
+                calls.push(['or', a]);
+                return {};
+              },
+          },
+        ),
+        filter,
+        c.v.userId,
+        'or(table_id.is.null,status.neq.pending)',
+      );
+      const expr = calls[0][1][0] as string;
+      expect(balanced(expr)).toBe(true);
+      expect(expr).not.toMatch(/,,|\(,|,\)/);
+    }
   });
 });

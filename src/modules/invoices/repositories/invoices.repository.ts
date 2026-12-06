@@ -375,32 +375,63 @@ export class InvoicesRepository extends ScopedRepository {
   /**
    * Narrows a list to what the viewer may see (mirror of InvoiceViewScopeService.canView).
    * Every interpolated value is a validated UUID (listFilter rejects anything else).
+   *
+   * The whole visibility rule is ONE PostgREST logic tree sent as a single `or` parameter, so
+   * nothing depends on how repeated `or` parameters combine; the other mandatory condition
+   * (`alsoRequire`) is placed INSIDE that same tree with an explicit `and(...)`. The tenant is a
+   * separate top-level `eq` and can never be widened by an OR.
+   *
+   *   an ordinary order : held = false  AND the usual scope (owner / view.all|branch / table)
+   *   a parked cart     : held = true   AND the branch scope AND (shared OR parked by me)
    */
-  private applyViewFilter<Q>(base: Q, f: InvoiceListFilter, me: string): Q {
+  private applyViewFilter<Q>(
+    base: Q,
+    f: InvoiceListFilter,
+    me: string,
+    alsoRequire?: string,
+  ): Q {
     const query = base as unknown as ViewQuery;
     if (f.kind === 'deny')
       return query.eq(
         'id',
         '00000000-0000-0000-0000-000000000000',
       ) as unknown as Q;
-    if (f.wholeScope) {
-      if (f.branchId === null) return base;
-      if (!f.ownBranchless)
-        return query.eq('branch_id', f.branchId) as unknown as Q;
-      return query.or(
-        `branch_id.eq.${f.branchId},and(branch_id.is.null,cashier_id.eq.${me})`,
-      ) as unknown as Q;
+
+    const branchScope = (): string | null => {
+      if (f.branchId === null) return null;
+      if (!f.ownBranchless) return `branch_id.eq.${f.branchId}`;
+      return `or(branch_id.eq.${f.branchId},and(branch_id.is.null,cashier_id.eq.${me}))`;
+    };
+
+    let ordinary: string | null;
+    if (f.wholeScope) ordinary = branchScope();
+    else {
+      const parts: string[] = [];
+      if (f.branchId === null) parts.push(`cashier_id.eq.${me}`);
+      else if (f.ownBranchless)
+        parts.push(
+          `and(cashier_id.eq.${me},or(branch_id.eq.${f.branchId},branch_id.is.null))`,
+        );
+      else parts.push(`and(cashier_id.eq.${me},branch_id.eq.${f.branchId})`);
+      if (f.tableBranchId)
+        parts.push(`and(table_id.not.is.null,branch_id.eq.${f.tableBranchId})`);
+      ordinary = `or(${parts.join(',')})`;
     }
-    const parts: string[] = [];
-    if (f.branchId === null) parts.push(`cashier_id.eq.${me}`);
-    else if (f.ownBranchless)
-      parts.push(
-        `and(cashier_id.eq.${me},or(branch_id.eq.${f.branchId},branch_id.is.null))`,
-      );
-    else parts.push(`and(cashier_id.eq.${me},branch_id.eq.${f.branchId})`);
-    if (f.tableBranchId)
-      parts.push(`and(table_id.not.is.null,branch_id.eq.${f.tableBranchId})`);
-    return query.or(parts.join(',')) as unknown as Q;
+
+    const ordinaryAlt = ordinary
+      ? `and(held.is.false,${ordinary})`
+      : 'held.is.false';
+    const heldParts = [
+      'held.is.true',
+      branchScope(),
+      `or(held_visibility.eq.all_cashiers,held_by.eq.${me})`,
+    ].filter((p): p is string => p !== null);
+    const heldAlt = `and(${heldParts.join(',')})`;
+
+    const alternatives = `${ordinaryAlt},${heldAlt}`;
+    return query.or(
+      alsoRequire ? `and(${alsoRequire},or(${alternatives}))` : alternatives,
+    ) as unknown as Q;
   }
 
   /** The few order columns the view-scope decision needs (no financial data). */
@@ -435,12 +466,22 @@ export class InvoicesRepository extends ScopedRepository {
     // المكتملة التي نتجت عن استئنافها.
     let query = this.ordersQuery(tenant)
       .select(this.ORDER_SELECT)
-      .is('deleted_at', null)
-      // unfinished dine-in orders (open table) are not invoices
-      .or('table_id.is.null,status.neq.pending');
+      .is('deleted_at', null);
+
+    // unfinished dine-in orders (open table) are not invoices
+    const notOpenTable = 'or(table_id.is.null,status.neq.pending)';
+    if (!view) query = query.or('table_id.is.null,status.neq.pending');
 
     if (branchId) query = query.eq('branch_id', branchId);
-    if (view) query = this.applyViewFilter(query, view.filter, view.userId);
+    // with a viewer, the open-table rule and the visibility rule travel in ONE `or` tree (see
+    // applyViewFilter) instead of two separate `or` parameters
+    if (view)
+      query = this.applyViewFilter(
+        query,
+        view.filter,
+        view.userId,
+        notOpenTable,
+      );
     if (dateFrom) query = query.gte('created_at', dateFrom);
     if (dateTo) query = query.lte('created_at', dateTo + 'T23:59:59.999Z');
     if (status) query = query.eq('status', status);

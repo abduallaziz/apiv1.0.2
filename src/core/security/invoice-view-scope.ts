@@ -25,6 +25,10 @@ export interface ViewableOrder {
   branch_id?: string | null;
   cashier_id?: string | null;
   table_id?: string | null;
+  /** Parked cart columns. A row that carries `held: true` follows the held-order privacy rule in every invoice read. */
+  held?: boolean | null;
+  held_by?: string | null;
+  held_visibility?: string | null;
 }
 
 /**
@@ -79,7 +83,9 @@ const UUID_RE =
  *  2. branch: a restricted user (users.branch_id) never leaves their branch, whatever permissions
  *     they hold (including invoice.view.all); only a central user reaches every branch. An order
  *     with no branch is never assigned to one: a restricted user sees it only if it is theirs.
- *  3. scope: owner of the order, invoice.view.all, invoice.view.branch, or the dine-in exception
+ *  3. held carts: a row with `held: true` is visible only to who parked it, or to anyone of the branch
+ *     when parked as `all_cashiers`; this overrides every role and permission below
+ *  4. scope: owner of the order, invoice.view.all, invoice.view.branch, or the dine-in exception
  *     (table order + tables.manage + the order's branch is the user's authorized branch: their own
  *     branch, or for a central user the branch of their currently open shift).
  *
@@ -123,11 +129,18 @@ export class InvoiceViewScopeService {
     const contextBranch = viewer.isolatedBranchId;
     const orderBranch = order.branch_id ?? null;
     const isOwner = !!order.cashier_id && order.cashier_id === viewer.userId;
+    // A parked cart is private to whoever parked it unless it was parked as shared: no role, and
+    // no invoice.view.all / invoice.view.branch, lifts that.
+    const heldAllowed =
+      order.held !== true ||
+      order.held_visibility === 'all_cashiers' ||
+      (!!order.held_by && order.held_by === viewer.userId);
 
     // 2. branch
     if (orderBranch === null) {
       // never assigned to a branch automatically: a restricted user only sees their own legacy order
-      if (userBranch !== null || contextBranch !== null) return isOwner;
+      if (userBranch !== null || contextBranch !== null)
+        return isOwner && (mode === 'branch' || heldAllowed);
     } else {
       if (contextBranch !== null && orderBranch !== contextBranch) return false;
       const access = await this.branchAuthorization.authorizeRecordAccess(
@@ -143,7 +156,10 @@ export class InvoiceViewScopeService {
 
     if (mode === 'branch') return true;
 
-    // 3. scope
+    // 3. held-order privacy, then scope. A held cart is judged by the held rule alone (tenant and
+    //    branch passed above): the parker, or any user of the branch when it is shared.
+    if (!heldAllowed) return false;
+    if (order.held === true) return true;
     if (isOwner) return true;
     if (await this.has(viewer, 'invoice.view.all')) return true;
     if (await this.has(viewer, 'invoice.view.branch')) return true;
@@ -151,24 +167,16 @@ export class InvoiceViewScopeService {
   }
 
   /**
-   * A held (parked) cart: tenant + branch like a kitchen ticket, then only the one who parked it,
-   * or anyone when it was parked as shared (`all_cashiers`) - the same rule `findHeldOrders` lists by.
+   * A held (parked) cart: tenant + branch, then only the one who parked it, or anyone when it was
+   * parked as shared (`all_cashiers`) - the same rule `findHeldOrders` lists by. This is the very
+   * rule `canView(…, 'invoice')` applies to a held row, so the three read routes cannot disagree.
    */
   async canViewHeld(
     viewer: InvoiceViewer,
-    order:
-      | (ViewableOrder & {
-          held?: boolean | null;
-          held_by?: string | null;
-          held_visibility?: string | null;
-        })
-      | null
-      | undefined,
+    order: ViewableOrder | null | undefined,
   ): Promise<boolean> {
     if (!order || order.held !== true) return false;
-    if (!(await this.canView(viewer, order, 'branch'))) return false;
-    if (order.held_visibility === 'all_cashiers') return true;
-    return !!order.held_by && order.held_by === viewer.userId;
+    return this.canView(viewer, order, 'invoice');
   }
 
   /**

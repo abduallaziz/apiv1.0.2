@@ -1676,6 +1676,8 @@ export class InvoicesService {
         subtotal,
       },
     });
+    // a parked cart is a row of the invoice list: a cached page must not outlive it
+    await this.invalidateList(tenant.tenantId);
 
     return this.repo.findById(tenant, order.id);
   }
@@ -1717,6 +1719,8 @@ export class InvoicesService {
     if (!updated) {
       throw new NotFoundException('Held order not found');
     }
+    // a cart switched from shared to private must leave every cached list at once
+    await this.invalidateList(tenant.tenantId);
     return updated;
   }
 
@@ -1740,6 +1744,7 @@ export class InvoicesService {
       resource_id: id,
       branch_id: cancelled.branch_id ?? null,
     });
+    await this.invalidateList(tenant.tenantId);
 
     return { id, held: false };
   }
