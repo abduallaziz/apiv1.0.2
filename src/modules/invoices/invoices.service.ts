@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ServiceUnavailableException,
   Logger,
   Optional,
 } from '@nestjs/common';
@@ -83,6 +84,9 @@ function buildZatcaBuyer(
 }
 
 const INVOICES_LIST_TTL = 240; // 4 minutes
+// The invoice list pages of one tenant share ONE cache version (see RedisCacheService.readVersion):
+// any change that must leave cached pages is a version bump, never a best-effort key scan.
+const invoicesListCacheNs = (tenantId: string) => `invoices:list:${tenantId}`;
 const invoicesListCacheKey = (
   tenantId: string,
   branchId: string | undefined,
@@ -92,8 +96,9 @@ const invoicesListCacheKey = (
   page: number,
   perPage: number,
   scopeTag: string,
+  version: string,
 ) =>
-  `invoices:list:tenant:${tenantId}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}:scope:${scopeTag}`;
+  `invoices:list:tenant:${tenantId}:v:${version}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}:scope:${scopeTag}`;
 
 import {
   InvoiceViewScopeService,
@@ -293,7 +298,13 @@ export class InvoicesService {
         : Promise.resolve(null),
       tenant.tenantId
         ? this.tenantsRepo.getTaxConfig(tenant.tenantId)
-        : Promise.resolve({ tax_rate: 0, tax_inclusive_pricing: false, tax_category: 'S' as const, tax_exemption_reason_code: null, tax_exemption_reason: null }),
+        : Promise.resolve({
+            tax_rate: 0,
+            tax_inclusive_pricing: false,
+            tax_category: 'S' as const,
+            tax_exemption_reason_code: null,
+            tax_exemption_reason: null,
+          }),
       this.loyaltyService.getSettings(tenant.tenantId),
     ]);
     const taxRate = taxConfig.tax_rate;
@@ -556,8 +567,11 @@ export class InvoicesService {
         }
         // Items with variants (size/colour): the customer's variant is
         // required so the right stock row is deducted.
-        let variant: { id: string; name: string; price_adjustment: number } | null =
-          null;
+        let variant: {
+          id: string;
+          name: string;
+          price_adjustment: number;
+        } | null = null;
         if (basic.has_variants || basic.variants.length > 0) {
           const chosen = dto.free_item_variants?.find(
             (c) =>
@@ -569,7 +583,8 @@ export class InvoicesService {
               `Choose a variant for free item ${basic.name}`,
             );
           }
-          variant = basic.variants.find((v) => v.id === chosen.variant_id) ?? null;
+          variant =
+            basic.variants.find((v) => v.id === chosen.variant_id) ?? null;
           if (!variant) {
             throw new BadRequestException(
               `Variant ${chosen.variant_id} is not an active variant of ${basic.name}`,
@@ -863,7 +878,9 @@ export class InvoicesService {
                     name: item.item_name,
                     quantity: item.quantity,
                     unit_price: item.unit_price,
-                    total: parseFloat((item.unit_price * item.quantity).toFixed(2)),
+                    total: parseFloat(
+                      (item.unit_price * item.quantity).toFixed(2),
+                    ),
                   })),
                   discount: built.discount_amount,
                   total: built.total,
@@ -1428,6 +1445,21 @@ export class InvoicesService {
         ? await this.viewScope.listFilter(viewer, branchId)
         : ({ kind: 'deny' } as const);
     if (filter.kind === 'deny') return [];
+    // The cache is used only under a PROVEN version: if it cannot be proven (Redis error, or a
+    // privacy change in flight) the request reads the database and neither reads nor writes the cache.
+    const ns = invoicesListCacheNs(tenant.tenantId);
+    const version = await this.cache.readVersion(ns);
+    if (version === null) {
+      return this.repo.findAll(
+        tenant,
+        branchId,
+        dateFrom,
+        dateTo,
+        pagination,
+        status,
+        { filter, userId: viewer.userId },
+      );
+    }
     const cacheKey = invoicesListCacheKey(
       tenant.tenantId,
       branchId,
@@ -1437,6 +1469,7 @@ export class InvoicesService {
       pagination.page,
       pagination.perPage,
       filter.cacheTag,
+      version,
     );
 
     const cached =
@@ -1458,7 +1491,20 @@ export class InvoicesService {
     return data;
   }
 
+  /**
+   * Ordinary invalidation (new / cancelled invoices, parked carts): advance the tenant's list version
+   * (atomic; one retry), then sweep keys of the old unversioned format for instances still running
+   * the previous release. Best effort like before: none of these changes makes a cached page reveal
+   * something to someone who may not see it (privacy-tightening changes use the strict path below).
+   */
   private async invalidateList(tenantId: string): Promise<void> {
+    const ns = invoicesListCacheNs(tenantId);
+    if (!(await this.cache.bumpVersion(ns))) {
+      if (!(await this.cache.bumpVersion(ns)))
+        this.logger.warn(
+          `invoice list version bump failed (tenant ${tenantId})`,
+        );
+    }
     await this.cache.delByPrefix(`invoices:list:tenant:${tenantId}:`);
   }
 
@@ -1569,9 +1615,13 @@ export class InvoicesService {
 
     // ZATCA: a cancelled sale that has a signed document gets its credit note (off unless ZATCA_ENABLED).
     if (this.zatca.enabled) {
-      await this.zatca.issueCreditNote(tenant, id, dto.reason ?? 'cancelled').catch((err) => {
-        this.logger.error(`ZATCA credit note failed for cancelled invoice ${id}: ${err?.message ?? err}`);
-      });
+      await this.zatca
+        .issueCreditNote(tenant, id, dto.reason ?? 'cancelled')
+        .catch((err) => {
+          this.logger.error(
+            `ZATCA credit note failed for cancelled invoice ${id}: ${err?.message ?? err}`,
+          );
+        });
     }
 
     // يعكس أي خصم مخزون تم فعليًا عند البيع (لا شيء إن لم يُخصَم أصلًا) — best-effort أيضًا
@@ -1711,16 +1761,34 @@ export class InvoicesService {
     id: string,
     visibility: HeldOrderVisibility,
   ) {
-    const updated = await this.repo.updateHeldVisibility(
-      tenant,
-      id,
-      visibility,
-    );
+    // Privacy-tightening change: it is applied only once the list cache is provably fenced.
+    // begin = atomic version bump + "change in flight" marker (no reader can cache meanwhile);
+    // end = another bump after the database write, so nothing read before the write survives.
+    // If Redis cannot confirm the fence the change is NOT applied (nothing to undo, nothing stale).
+    const ns = invoicesListCacheNs(tenant.tenantId);
+    const token = await this.cache.beginInvalidation(ns);
+    if (!token) {
+      throw new ServiceUnavailableException(
+        'Held cart visibility cannot be changed right now. Try again shortly.',
+      );
+    }
+    let updated: Awaited<
+      ReturnType<InvoicesRepository['updateHeldVisibility']>
+    >;
+    try {
+      updated = await this.repo.updateHeldVisibility(tenant, id, visibility);
+    } finally {
+      // If this fails the marker simply expires (RedisCacheService.PENDING_TTL_SECONDS) and no
+      // reader could cache in between, so no stale page exists under the current version.
+      if (!(await this.cache.endInvalidation(ns, token)))
+        this.logger.warn(
+          `invoice list fence release failed (tenant ${tenant.tenantId}); it expires on its own`,
+        );
+    }
     if (!updated) {
       throw new NotFoundException('Held order not found');
     }
-    // a cart switched from shared to private must leave every cached list at once
-    await this.invalidateList(tenant.tenantId);
+    await this.cache.delByPrefix(`invoices:list:tenant:${tenant.tenantId}:`);
     return updated;
   }
 

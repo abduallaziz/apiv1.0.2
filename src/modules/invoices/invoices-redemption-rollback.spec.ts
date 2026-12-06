@@ -24,44 +24,45 @@ function build(opts: {
     insertItems: jest.fn().mockResolvedValue([]),
     createWithItemsPooled: opts.createFails
       ? jest.fn().mockRejectedValue(new Error('db exploded'))
-      : jest
-          .fn()
-          .mockResolvedValue({
-            id: 'order-1',
-            invoice_no: 'INV-000007',
-            stockDeducted: !!opts.stockDeducted,
-          }),
-    getBranchDefaultWarehouse: jest.fn().mockResolvedValue(opts.warehouse ?? null),
+      : jest.fn().mockResolvedValue({
+          id: 'order-1',
+          invoice_no: 'INV-000007',
+          stockDeducted: !!opts.stockDeducted,
+        }),
+    getBranchDefaultWarehouse: jest
+      .fn()
+      .mockResolvedValue(opts.warehouse ?? null),
     deductStockForSale: jest.fn().mockResolvedValue(undefined),
     hasTrackedItems: jest.fn().mockResolvedValue(!!opts.tracked),
-    getInvoiceNumberFormat: jest.fn().mockResolvedValue({ prefix: 'INV-', padding: 6 }),
-    getItemBasics: jest
+    getInvoiceNumberFormat: jest
       .fn()
-      .mockResolvedValue(
-        new Map([
-          ['shirt', { name: 'Shirt', price: 60, has_variants: false, variants: [] }],
-          [
-            'tee',
-            {
-              name: 'Tee',
-              price: 40,
-              has_variants: true,
-              variants: [
-                { id: 'v-m', name: 'M', price_adjustment: 0 },
-                { id: 'v-xl', name: 'XL', price_adjustment: 5 },
-              ],
-            },
-          ],
-        ]),
-      ),
+      .mockResolvedValue({ prefix: 'INV-', padding: 6 }),
+    getItemBasics: jest.fn().mockResolvedValue(
+      new Map([
+        [
+          'shirt',
+          { name: 'Shirt', price: 60, has_variants: false, variants: [] },
+        ],
+        [
+          'tee',
+          {
+            name: 'Tee',
+            price: 40,
+            has_variants: true,
+            variants: [
+              { id: 'v-m', name: 'M', price_adjustment: 0 },
+              { id: 'v-xl', name: 'XL', price_adjustment: 5 },
+            ],
+          },
+        ],
+      ]),
+    ),
   };
   const rewards = {
-    previewSelection: jest
-      .fn()
-      .mockResolvedValue({
-        discountAmount: opts.previewDiscount,
-        freeItemGrants: opts.grants ?? [],
-      }),
+    previewSelection: jest.fn().mockResolvedValue({
+      discountAmount: opts.previewDiscount,
+      freeItemGrants: opts.grants ?? [],
+    }),
     redeemSelected: jest.fn().mockResolvedValue([]),
     releaseSelected: jest.fn().mockResolvedValue(1),
     attachOrder: jest.fn().mockResolvedValue(undefined),
@@ -74,7 +75,9 @@ function build(opts: {
     { recordInvoice: jest.fn() } as any,
     {
       getTaxRate: jest.fn().mockResolvedValue(0),
-      getTaxConfig: jest.fn().mockResolvedValue({ tax_rate: 0, tax_inclusive_pricing: false }),
+      getTaxConfig: jest
+        .fn()
+        .mockResolvedValue({ tax_rate: 0, tax_inclusive_pricing: false }),
     } as any,
     { getSettings: jest.fn().mockResolvedValue({ enabled: false }) } as any,
     {} as any,
@@ -92,7 +95,11 @@ function build(opts: {
       recordBranchActivity: jest.fn().mockResolvedValue(undefined),
     } as any,
     { notify: jest.fn().mockResolvedValue(undefined) } as any,
-    { delByPrefix: jest.fn().mockResolvedValue(undefined) } as any,
+    {
+      delByPrefix: jest.fn().mockResolvedValue(undefined),
+      bumpVersion: jest.fn().mockResolvedValue(true),
+      readVersion: jest.fn().mockResolvedValue(null),
+    } as any,
     { get: jest.fn((k: string) => !!opts.flags?.includes(k)) } as any,
     { assertOpenSession: jest.fn().mockResolvedValue(undefined) } as any,
     {} as any,
@@ -125,21 +132,42 @@ const dto = () =>
     redeem_reward_instance_ids: ['r1'],
   }) as any;
 const call = (s: InvoicesService) =>
-  s.create(new TenantContext('t1', 'b1'), dto(), 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+  s.create(
+    new TenantContext('t1', 'b1'),
+    dto(),
+    'u1',
+    'cashier',
+    'b1',
+    'shift-1',
+    '1.1.1.1',
+    'dev',
+  );
 
 describe('InvoicesService.create — reward redemption safety', () => {
   it('allows a free sale (total 0) and needs no tendered cash', async () => {
     const { service, rewards, repo } = build({ previewDiscount: 5 }); // covers the whole 5.00
     const free = { ...dto(), cash_tendered: undefined };
     await expect(
-      service.create(new TenantContext('t1', 'b1'), free, 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev'),
+      service.create(
+        new TenantContext('t1', 'b1'),
+        free,
+        'u1',
+        'cashier',
+        'b1',
+        'shift-1',
+        '1.1.1.1',
+        'dev',
+      ),
     ).resolves.toBeDefined();
     expect(rewards.redeemSelected).toHaveBeenCalledTimes(1);
     expect(repo.create).toHaveBeenCalledTimes(1);
   });
 
   it('gives the reward back when order creation fails after redemption', async () => {
-    const { service, rewards } = build({ previewDiscount: 2, createFails: true });
+    const { service, rewards } = build({
+      previewDiscount: 2,
+      createFails: true,
+    });
     await expect(call(service)).rejects.toThrow('db exploded');
     expect(rewards.redeemSelected).toHaveBeenCalledTimes(1);
     expect(rewards.releaseSelected).toHaveBeenCalledWith('t1', 'c1', ['r1']);
@@ -158,7 +186,16 @@ describe('InvoicesService.create — free-item reward becomes a $0 stock line', 
 
   it('adds the free item as a 0-priced order line without changing the totals', async () => {
     const { service, repo } = build({ previewDiscount: 0, grants });
-    await service.create(new TenantContext('t1', 'b1'), dto(), 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+    await service.create(
+      new TenantContext('t1', 'b1'),
+      dto(),
+      'u1',
+      'cashier',
+      'b1',
+      'shift-1',
+      '1.1.1.1',
+      'dev',
+    );
     const header = repo.create.mock.calls[0][1];
     expect(header.subtotal).toBe(5);
     expect(header.total).toBe(5);
@@ -175,8 +212,21 @@ describe('InvoicesService.create — free-item reward becomes a $0 stock line', 
   });
 
   it('sends the free item to stock deduction too', async () => {
-    const { service, repo } = build({ previewDiscount: 0, grants, warehouse: 'w1' });
-    await service.create(new TenantContext('t1', 'b1'), dto(), 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+    const { service, repo } = build({
+      previewDiscount: 0,
+      grants,
+      warehouse: 'w1',
+    });
+    await service.create(
+      new TenantContext('t1', 'b1'),
+      dto(),
+      'u1',
+      'cashier',
+      'b1',
+      'shift-1',
+      '1.1.1.1',
+      'dev',
+    );
     const sent = repo.deductStockForSale.mock.calls[0][4];
     expect(sent.map((i: any) => i.item_id)).toEqual(['i1', 'shirt']);
   });
@@ -185,11 +235,29 @@ describe('InvoicesService.create — free-item reward becomes a $0 stock line', 
     const teeGrant = [{ reward_instance_id: 'r1', item_id: 'tee' }];
     const withVariants = (v?: any[]) => ({ ...dto(), free_item_variants: v });
     const run = (s: InvoicesService, d: any) =>
-      s.create(new TenantContext('t1', 'b1'), d, 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+      s.create(
+        new TenantContext('t1', 'b1'),
+        d,
+        'u1',
+        'cashier',
+        'b1',
+        'shift-1',
+        '1.1.1.1',
+        'dev',
+      );
 
     it('adds the chosen variant to the $0 line and to stock deduction', async () => {
-      const { service, repo } = build({ previewDiscount: 0, grants: teeGrant, warehouse: 'w1' });
-      await run(service, withVariants([{ reward_instance_id: 'r1', item_id: 'tee', variant_id: 'v-xl' }]));
+      const { service, repo } = build({
+        previewDiscount: 0,
+        grants: teeGrant,
+        warehouse: 'w1',
+      });
+      await run(
+        service,
+        withVariants([
+          { reward_instance_id: 'r1', item_id: 'tee', variant_id: 'v-xl' },
+        ]),
+      );
       const line = repo.insertItems.mock.calls[0][0][1];
       expect(line).toMatchObject({
         item_id: 'tee',
@@ -199,19 +267,36 @@ describe('InvoicesService.create — free-item reward becomes a $0 stock line', 
         official_price_snapshot: 45,
       });
       const sent = repo.deductStockForSale.mock.calls[0][4];
-      expect(sent[1]).toMatchObject({ item_id: 'tee', variant_id: 'v-xl', quantity: 1 });
+      expect(sent[1]).toMatchObject({
+        item_id: 'tee',
+        variant_id: 'v-xl',
+        quantity: 1,
+      });
     });
 
     it('rejects before redeeming when no variant was chosen', async () => {
-      const { service, rewards } = build({ previewDiscount: 0, grants: teeGrant });
-      await expect(run(service, withVariants())).rejects.toThrow(/Choose a variant/);
+      const { service, rewards } = build({
+        previewDiscount: 0,
+        grants: teeGrant,
+      });
+      await expect(run(service, withVariants())).rejects.toThrow(
+        /Choose a variant/,
+      );
       expect(rewards.redeemSelected).not.toHaveBeenCalled();
     });
 
     it('rejects a variant that does not belong to the item', async () => {
-      const { service, rewards } = build({ previewDiscount: 0, grants: teeGrant });
+      const { service, rewards } = build({
+        previewDiscount: 0,
+        grants: teeGrant,
+      });
       await expect(
-        run(service, withVariants([{ reward_instance_id: 'r1', item_id: 'tee', variant_id: 'v-other' }])),
+        run(
+          service,
+          withVariants([
+            { reward_instance_id: 'r1', item_id: 'tee', variant_id: 'v-other' },
+          ]),
+        ),
       ).rejects.toThrow(/not an active variant/);
       expect(rewards.redeemSelected).not.toHaveBeenCalled();
     });
@@ -228,30 +313,59 @@ describe('InvoicesService.create — free-item reward becomes a $0 stock line', 
 describe('InvoicesService.create — stock deducted inside the sale transaction (COGS with the entry)', () => {
   const flags = ['POOLED_INVOICE_WRITES_ENABLED', 'POOLED_STOCK_IN_TX_ENABLED'];
   const run = (s: InvoicesService) =>
-    s.create(new TenantContext('t1', 'b1'), { ...dto(), redeem_reward_instance_ids: undefined }, 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+    s.create(
+      new TenantContext('t1', 'b1'),
+      { ...dto(), redeem_reward_instance_ids: undefined },
+      'u1',
+      'cashier',
+      'b1',
+      'shift-1',
+      '1.1.1.1',
+      'dev',
+    );
 
   it('passes the warehouse to the pooled transaction and does NOT deduct again after commit', async () => {
-    const { service, repo } = build({ previewDiscount: 0, flags, warehouse: 'w1', stockDeducted: true });
+    const { service, repo } = build({
+      previewDiscount: 0,
+      flags,
+      warehouse: 'w1',
+      stockDeducted: true,
+    });
     await run(service);
-    expect(repo.createWithItemsPooled.mock.calls[0][3]).toEqual({ warehouseId: 'w1' });
+    expect(repo.createWithItemsPooled.mock.calls[0][3]).toEqual({
+      warehouseId: 'w1',
+    });
     expect(repo.deductStockForSale).not.toHaveBeenCalled();
   });
 
   it('falls back to the post-commit deduction when the in-transaction one failed', async () => {
-    const { service, repo } = build({ previewDiscount: 0, flags, warehouse: 'w1', stockDeducted: false });
+    const { service, repo } = build({
+      previewDiscount: 0,
+      flags,
+      warehouse: 'w1',
+      stockDeducted: false,
+    });
     await run(service);
     expect(repo.deductStockForSale).toHaveBeenCalledTimes(1);
   });
 
   it('flag off: nothing is deducted in the transaction and the old post-commit deduction runs', async () => {
-    const { service, repo } = build({ previewDiscount: 0, flags: ['POOLED_INVOICE_WRITES_ENABLED'], warehouse: 'w1' });
+    const { service, repo } = build({
+      previewDiscount: 0,
+      flags: ['POOLED_INVOICE_WRITES_ENABLED'],
+      warehouse: 'w1',
+    });
     await run(service);
     expect(repo.createWithItemsPooled.mock.calls[0][3]).toBeUndefined();
     expect(repo.deductStockForSale).toHaveBeenCalledTimes(1);
   });
 
   it('no default warehouse: no in-transaction deduction is requested', async () => {
-    const { service, repo } = build({ previewDiscount: 0, flags, warehouse: null });
+    const { service, repo } = build({
+      previewDiscount: 0,
+      flags,
+      warehouse: null,
+    });
     await run(service);
     expect(repo.createWithItemsPooled.mock.calls[0][3]).toBeUndefined();
   });
@@ -259,32 +373,68 @@ describe('InvoicesService.create — stock deducted inside the sale transaction 
 
 describe('InvoicesService.create — sequential invoice number', () => {
   it('takes the number inside the sale transaction with the designer format and returns it', async () => {
-    const { service, repo } = build({ previewDiscount: 0, flags: ['POOLED_INVOICE_WRITES_ENABLED'] });
-    const res: any = await service.create(new TenantContext('t1', 'b1'), { ...dto(), redeem_reward_instance_ids: undefined }, 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+    const { service, repo } = build({
+      previewDiscount: 0,
+      flags: ['POOLED_INVOICE_WRITES_ENABLED'],
+    });
+    const res: any = await service.create(
+      new TenantContext('t1', 'b1'),
+      { ...dto(), redeem_reward_instance_ids: undefined },
+      'u1',
+      'cashier',
+      'b1',
+      'shift-1',
+      '1.1.1.1',
+      'dev',
+    );
     expect(repo.getInvoiceNumberFormat).toHaveBeenCalledWith('t1', 'b1');
-    expect(repo.createWithItemsPooled.mock.calls[0][4]).toEqual({ prefix: 'INV-', padding: 6 });
+    expect(repo.createWithItemsPooled.mock.calls[0][4]).toEqual({
+      prefix: 'INV-',
+      padding: 6,
+    });
     expect(res.invoice_no).toBe('INV-000007');
   });
 });
 
 describe('InvoicesService.create — no usable default warehouse is never silent', () => {
   const run = (s: InvoicesService) =>
-    s.create(new TenantContext('t1', 'b1'), { ...dto(), redeem_reward_instance_ids: undefined }, 'u1', 'cashier', 'b1', 'shift-1', '1.1.1.1', 'dev');
+    s.create(
+      new TenantContext('t1', 'b1'),
+      { ...dto(), redeem_reward_instance_ids: undefined },
+      'u1',
+      'cashier',
+      'b1',
+      'shift-1',
+      '1.1.1.1',
+      'dev',
+    );
 
   it('warns the cashier (stock_warning) when stock-tracked items are sold without a warehouse', async () => {
-    const { service } = build({ previewDiscount: 0, warehouse: null, tracked: true });
+    const { service } = build({
+      previewDiscount: 0,
+      warehouse: null,
+      tracked: true,
+    });
     const res: any = await run(service);
     expect(res.stock_warning).toMatch(/No default warehouse/);
   });
 
   it('stays quiet when nothing sold is stock-tracked (services, car wash)', async () => {
-    const { service } = build({ previewDiscount: 0, warehouse: null, tracked: false });
+    const { service } = build({
+      previewDiscount: 0,
+      warehouse: null,
+      tracked: false,
+    });
     const res: any = await run(service);
     expect(res.stock_warning ?? null).toBeNull();
   });
 
   it('never blocks the sale', async () => {
-    const { service, repo } = build({ previewDiscount: 0, warehouse: null, tracked: true });
+    const { service, repo } = build({
+      previewDiscount: 0,
+      warehouse: null,
+      tracked: true,
+    });
     await expect(run(service)).resolves.toBeDefined();
     expect(repo.create).toHaveBeenCalledTimes(1);
   });
@@ -298,15 +448,24 @@ describe('LoyaltyService.restoreRedeemedPoints', () => {
       let row: any;
       const q: any = {};
       q.select = () => q;
-      q.insert = (r: any) => ((op = 'insert'), (row = r), writes.push({ table, op, row }), Promise.resolve({ error: null }));
+      q.insert = (r: any) => (
+        (op = 'insert'),
+        (row = r),
+        writes.push({ table, op, row }),
+        Promise.resolve({ error: null })
+      );
       q.update = (r: any) => ((op = 'update'), (row = r), q);
       q.eq = () => q;
-      q.maybeSingle = () => Promise.resolve({ data: { loyalty_points: rows.points }, error: null });
+      q.maybeSingle = () =>
+        Promise.resolve({ data: { loyalty_points: rows.points }, error: null });
       q.then = (res: any) => {
         if (op === 'update') {
           const hit = updateHits.shift() ?? true;
           if (hit) writes.push({ table, op, row });
-          return Promise.resolve({ data: hit ? [{ id: 'c1' }] : [], error: null }).then(res);
+          return Promise.resolve({
+            data: hit ? [{ id: 'c1' }] : [],
+            error: null,
+          }).then(res);
         }
         return Promise.resolve({ data: [], error: null }).then(res);
       };
@@ -318,12 +477,18 @@ describe('LoyaltyService.restoreRedeemedPoints', () => {
   it('adds the points back, never touches lifetime, and writes an adjustment ledger row', async () => {
     const s = fake({ points: 10 }, [true]);
     const svc = new LoyaltyService(s as any, {} as any, {} as any);
-    await expect(svc.restoreRedeemedPoints('t1', 'c1', 25, { branchId: 'b1' })).resolves.toBe(true);
+    await expect(
+      svc.restoreRedeemedPoints('t1', 'c1', 25, { branchId: 'b1' }),
+    ).resolves.toBe(true);
     const upd = s.writes.find((w) => w.op === 'update');
     expect(upd?.row).toEqual({ loyalty_points: 35 });
     expect(JSON.stringify(upd?.row)).not.toContain('lifetime');
     const led = s.writes.find((w) => w.table === 'loyalty_ledger');
-    expect(led?.row).toMatchObject({ type: 'adjustment', delta: 25, customer_id: 'c1' });
+    expect(led?.row).toMatchObject({
+      type: 'adjustment',
+      delta: 25,
+      customer_id: 'c1',
+    });
   });
 
   it('retries when the balance changed concurrently, then gives up cleanly', async () => {
