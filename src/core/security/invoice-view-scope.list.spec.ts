@@ -69,6 +69,7 @@ function evalExpr(expr: string, row: Row): boolean {
 
 class FakeQuery {
   preds: Array<(r: Row) => boolean> = [];
+  exprs: string[] = [];
   eq(col: string, val: string) {
     this.preds.push(
       (r) => (r as unknown as Record<string, unknown>)[col] === val,
@@ -76,6 +77,7 @@ class FakeQuery {
     return this;
   }
   or(expr: string) {
+    this.exprs.push(expr);
     this.preds.push((r) => splitTop(expr).some((p) => evalExpr(p, r)));
     return this;
   }
@@ -272,6 +274,98 @@ describe('invoice list filter matches canView exactly', () => {
       if (await svc.canView(v, r, 'invoice')) expected.push(r.id);
     }
     expect(fromDb).toEqual(expected.sort());
+  });
+
+  // findAll pins the requested branch with a top-level `branch_id = X`; when the scope's branch is
+  // that same X the branch tests inside the visibility tree are redundant and are dropped. This
+  // must change NOTHING about which rows come back.
+  const applyPinned = (
+    q: FakeQuery,
+    f: InvoiceListFilter,
+    me: string,
+    pinned: string | null,
+  ) =>
+    (
+      repo as unknown as {
+        applyViewFilter: (
+          q: FakeQuery,
+          f: InvoiceListFilter,
+          me: string,
+          alsoRequire?: string,
+          pinned?: string | null,
+        ) => FakeQuery;
+      }
+    ).applyViewFilter(q, f, me, OPEN_TABLE_RULE, pinned);
+
+  describe('branch-pinned simplification (generic-plan fix) is equivalent', () => {
+    const grid = CASES.flatMap((c) =>
+      [B1, B2].map((b) => ({
+        ...c,
+        pin: b,
+        label: `${c.name} / branch ${b === B1 ? 'B1' : 'B2'}`,
+      })),
+    );
+    it.each(grid)(
+      '$label: same rows as canView and as the full tree',
+      async ({ v, shift, pin }) => {
+        const svc = build(GRANTS, shift);
+        const f = await svc.listFilter(v, pin);
+        if (f.kind === 'deny') return;
+        const full = new FakeQuery();
+        applyPinned(full, f, v.userId, null).eq('branch_id', pin);
+        const pinned = new FakeQuery();
+        applyPinned(pinned, f, v.userId, pin).eq('branch_id', pin);
+        const ids = (q: FakeQuery) =>
+          q
+            .run(ROWS)
+            .map((r) => r.id)
+            .sort();
+        const expected: string[] = [];
+        for (const r of ROWS) {
+          if (r.branch_id !== pin) continue;
+          if (await svc.canView(v, r, 'invoice')) expected.push(r.id);
+        }
+        expect(ids(pinned)).toEqual(expected.sort());
+        expect(ids(pinned)).toEqual(ids(full)); // nothing extra, nothing lost
+      },
+    );
+
+    it('drops only branch tests: held and ownership/privacy tests stay in the pinned tree', async () => {
+      const svc = build(GRANTS, null);
+      const v = viewer('cashier', ME, B1);
+      const f = await svc.listFilter(v, B1);
+      const q = applyPinned(new FakeQuery(), f, ME, B1);
+      const text = q.exprs.join('|');
+      expect(text).not.toMatch(/branch_id/);
+      expect(text).toContain('held.is.false');
+      expect(text).toContain('held.is.true');
+      expect(text).toContain(`held_by.eq.${ME}`);
+      expect(text).toContain('held_visibility.eq.all_cashiers');
+    });
+
+    it('without a pinned branch the full branch scope is kept (restricted viewer, no branch param)', async () => {
+      const svc = build(GRANTS, null);
+      const v = viewer('cashier', ME, B1);
+      const f = await svc.listFilter(v, null);
+      const text = applyPinned(new FakeQuery(), f, ME, null).exprs.join('|');
+      expect(text).toContain(`branch_id.eq.${B1}`);
+    });
+
+    it('a pinned branch different from the scope branch keeps the full tree', async () => {
+      const svc = build(GRANTS, null);
+      const v = viewer('cashier', ME, B1);
+      const f = await svc.listFilter(v, B1);
+      const text = applyPinned(new FakeQuery(), f, ME, B2).exprs.join('|');
+      expect(text).toContain(`branch_id.eq.${B1}`);
+    });
+
+    it('rows without a branch never appear once a branch is pinned (top-level condition), simplified or not', async () => {
+      const svc = build(GRANTS, null);
+      const v = viewer('cashier', ME, B1);
+      const f = await svc.listFilter(v, B1);
+      const q = applyPinned(new FakeQuery(), f, ME, B1).eq('branch_id', B1);
+      expect(q.run(ROWS).some((r) => r.branch_id === null)).toBe(false);
+    });
   });
 
   it('a restricted user can never list another branch, even when asking for it or holding view.all', async () => {
