@@ -4,6 +4,7 @@ import {
   ConflictException,
   ForbiddenException,
   BadRequestException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { UsersRepository } from './users.repository';
@@ -630,7 +631,7 @@ export class UsersService {
     tenant: TenantContext,
     actorId: string,
   ) {
-    await this.findOne(id, tenant);
+    const existing = await this.findOne(id, tenant);
 
     const role = await this.usersRepository.findAccessibleRole(
       roleId,
@@ -640,8 +641,29 @@ export class UsersService {
 
     const currentCount = await this.usersRepository.countUserRoles(id);
 
+    // Accounts that predate user_roles hold their primary role only in
+    // users.role. Materialise that as the primary user_roles row first, so the
+    // role being added is always secondary and the user keeps their primary.
+    let becomesPrimary = currentCount === 0;
+    if (currentCount === 0) {
+      const legacyName = (existing as { role?: string }).role;
+      const legacyRole = legacyName
+        ? await this.usersRepository.findSystemRoleByName(legacyName)
+        : null;
+      if (legacyRole && legacyRole.id !== roleId) {
+        await this.usersRepository.insertUserRole(id, legacyRole.id, true);
+        becomesPrimary = false;
+      } else if (!legacyRole) {
+        // Cannot resolve the primary role: refuse rather than leave the user
+        // with a custom role as their only (primary) row.
+        throw new InternalServerErrorException(
+          'Cannot resolve the user primary role',
+        );
+      }
+    }
+
     try {
-      await this.usersRepository.insertUserRole(id, roleId, currentCount === 0);
+      await this.usersRepository.insertUserRole(id, roleId, becomesPrimary);
     } catch (err: any) {
       if (isUniqueViolation(err)) {
         throw new ConflictException(`User already has the "${role.name}" role`);
