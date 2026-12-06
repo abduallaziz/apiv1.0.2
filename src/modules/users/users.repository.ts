@@ -253,6 +253,20 @@ export class UsersRepository extends ScopedRepository {
     return data;
   }
 
+  // A system role (tenant_id IS NULL) by name — the row users.role refers to.
+  async findSystemRoleByName(
+    name: string,
+  ): Promise<{ id: string; name: string } | null> {
+    const { data, error } = await this.supabase
+      .from('roles')
+      .select('id, name')
+      .eq('name', name)
+      .is('tenant_id', null)
+      .maybeSingle();
+    if (error || !data) return null;
+    return data;
+  }
+
   async insertUserRole(
     userId: string,
     roleId: string,
