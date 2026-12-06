@@ -29,6 +29,24 @@ export class ShiftsRepository {
     }));
   }
 
+  /** A cashier's own shifts, newest first (the shift history of one user; never other users' rows). */
+  async findByCashier(cashierId: string, tenantId: string, branchId?: string | null, limit = 50) {
+    let q = this.supabase
+      .from('shifts')
+      .select(
+        'id, status, opening_cash, closing_cash, discrepancy, expected_cash, opened_at, closed_at, cashier_id, branch_id, register_id',
+      )
+      .eq('cashier_id', cashierId)
+      .eq('tenant_id', tenantId)
+      .is('deleted_at', null)
+      .order('opened_at', { ascending: false })
+      .limit(limit);
+    if (branchId) q = q.eq('branch_id', branchId);
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return data ?? [];
+  }
+
   /** `branchId` is passed under branch isolation: a shift is then per (cashier, branch). */
   async findOpenByUser(cashierId: string, tenantId: string, branchId?: string | null) {
     let q = this.supabase
