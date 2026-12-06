@@ -30,9 +30,7 @@ function buildService(overrides: {
     create: jest.fn().mockResolvedValue({ id: 'order-1' }),
     insertItems: jest.fn().mockResolvedValue(['oi-1', 'oi-2', 'oi-3']),
     createWithItemsPooled: jest.fn().mockResolvedValue({ id: 'order-1' }),
-    getInvoiceNumberFormat: jest
-      .fn()
-      .mockResolvedValue({ prefix: 'INV-', padding: 6 }),
+    getInvoiceNumberFormat: jest.fn().mockResolvedValue({ prefix: 'INV-', padding: 6 }),
     getBranchDefaultWarehouse: jest.fn().mockResolvedValue(null),
     // M184
     findViewRow: jest.fn().mockResolvedValue({
@@ -80,11 +78,7 @@ function buildService(overrides: {
     {} as any, // couponsService (unused — no coupon_code in these tests)
     { findById: jest.fn().mockResolvedValue(null) } as any, // customersService
     { notify: jest.fn().mockResolvedValue(undefined) } as any, // notificationService
-    {
-      delByPrefix: jest.fn().mockResolvedValue(undefined),
-      bumpVersion: jest.fn().mockResolvedValue(true),
-      readVersion: jest.fn().mockResolvedValue(null),
-    } as any, // cache
+    { delByPrefix: jest.fn().mockResolvedValue(undefined) } as any, // cache
     config as any,
     { assertOpenSession: jest.fn().mockResolvedValue(undefined) } as any, // shiftsService
     {} as any, // holdsRepo (unused — warehouseId null short-circuits the stock block)

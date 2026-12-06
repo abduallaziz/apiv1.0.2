@@ -8,8 +8,6 @@ import {
   InvoiceViewScopeService,
   InvoiceViewer,
 } from '../../core/security/invoice-view-scope';
-import { RedisCacheService } from '../../core/cache/redis-cache.service';
-import { FakeRedis } from '../../core/cache/testing/fake-redis';
 import { JwtPayload } from '../../shared/types/jwt-payload.type';
 
 // Real InvoiceViewScopeService + real BranchAuthorizationService + the real permission decision;
@@ -88,6 +86,7 @@ function buildInvoices(
   opts: {
     scope?: InvoiceViewScopeService | undefined;
     viewRowFails?: boolean;
+    redisDown?: boolean;
   } = {},
 ) {
   const repo = {
@@ -116,10 +115,18 @@ function buildInvoices(
     cancelHeldOrder: jest.fn().mockResolvedValue({ id: 'h1', branch_id: B1 }),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
-  // the REAL cache service (versioned namespaces) over an in-memory Redis stand-in
-  const fake = new FakeRedis();
-  const cache = new RedisCacheService(fake.asRedis());
-  const delSpy = jest.spyOn(cache, 'delByPrefix');
+  // Plain spies. With `redisDown` every cache call rejects, like a lost connection.
+  const cacheCall = () =>
+    opts.redisDown
+      ? jest.fn().mockRejectedValue(new Error('redis down'))
+      : jest.fn().mockResolvedValue(undefined);
+  const cache = {
+    get: opts.redisDown
+      ? jest.fn().mockRejectedValue(new Error('redis down'))
+      : jest.fn().mockResolvedValue(null),
+    set: cacheCall(),
+    delByPrefix: cacheCall(),
+  };
   const config = { get: jest.fn().mockReturnValue(false) };
   const service = new InvoicesService(
     repo as never,
@@ -132,7 +139,7 @@ function buildInvoices(
     {} as never,
     {} as never,
     {} as never,
-    cache,
+    cache as never,
     config as never,
     {} as never,
     {} as never,
@@ -147,7 +154,7 @@ function buildInvoices(
     undefined,
     'scope' in opts ? opts.scope : scopeService(),
   );
-  return { service, repo, audit, cache, fake, delSpy };
+  return { service, repo, audit, cache };
 }
 
 const TENANT = new TenantContext(T, B1);
@@ -356,7 +363,7 @@ describe('PATCH /invoices/:id/cancel and /note - visibility precedes every actio
   const dto = { reason: 'r' } as never;
 
   it('denied cancel touches nothing: no returns lookup, no write, no audit, no stock, no cache flush', async () => {
-    const { service, repo, audit, delSpy } = buildInvoices(colleague);
+    const { service, repo, audit, cache } = buildInvoices(colleague);
     await thrown(
       service.cancel(
         TENANT,
@@ -375,7 +382,7 @@ describe('PATCH /invoices/:id/cancel and /note - visibility precedes every actio
     expect(repo.cancelPooled).not.toHaveBeenCalled();
     expect(repo.reverseSaleStockDeduction).not.toHaveBeenCalled();
     expect(audit.log).not.toHaveBeenCalled();
-    expect(delSpy).not.toHaveBeenCalled();
+    expect(cache.delByPrefix).not.toHaveBeenCalled();
   });
 
   it('a manager of another branch cannot cancel; the same manager can in their own branch with unchanged effects', async () => {
@@ -536,7 +543,7 @@ describe('GET /invoices/held/:id', () => {
 });
 
 describe('GET /invoices (list)', () => {
-  it("queries with the viewer scope and never serves one user's cached page to another", async () => {
+  it('queries with the viewer scope for every user and never reads or writes a cached page', async () => {
     const { service, repo } = buildInvoices(null);
     await service.findAll(
       TENANT,
@@ -567,7 +574,7 @@ describe('GET /invoices (list)', () => {
     expect(view.filter.kind).toBe('allow');
   });
 
-  it('central whole-scope viewers share one cached page', async () => {
+  it('central whole-scope viewers are each answered by the database (no shared cached page)', async () => {
     const { service, repo } = buildInvoices(null);
     await service.findAll(
       TENANT,
@@ -589,7 +596,7 @@ describe('GET /invoices (list)', () => {
       undefined,
       viewerOf('owner', null, U_B),
     );
-    expect(repo.findAll).toHaveBeenCalledTimes(1);
+    expect(repo.findAll).toHaveBeenCalledTimes(2);
   });
 
   it('a restricted user asking for another branch gets an empty list and no query', async () => {
@@ -889,8 +896,7 @@ describe('parked carts (held orders): one privacy rule on GET /invoices/:id, GET
   it('cancel and note on someone else private cart do nothing: no write, no audit, no stock, no cache flush', async () => {
     const dto = { reason: 'r' } as never;
     for (const [, v] of VIEWERS) {
-      const { service, repo, audit, delSpy } =
-        buildInvoices(privateOfColleague);
+      const { service, repo, audit, cache } = buildInvoices(privateOfColleague);
       await thrown(
         service.cancel(TENANT, 'o1', dto, ME, 'owner', 'ip', 'dev', v),
       );
@@ -903,7 +909,7 @@ describe('parked carts (held orders): one privacy rule on GET /invoices/:id, GET
       expect(repo.reverseSaleStockDeduction).not.toHaveBeenCalled();
       expect(repo.updateNote).not.toHaveBeenCalled();
       expect(audit.log).not.toHaveBeenCalled();
-      expect(delSpy).not.toHaveBeenCalled();
+      expect(cache.delByPrefix).not.toHaveBeenCalled();
     }
   });
 
@@ -928,101 +934,11 @@ describe('parked carts (held orders): one privacy rule on GET /invoices/:id, GET
   });
 });
 
-describe('invoice list cache around parked carts', () => {
-  const PREFIX = `invoices:list:tenant:${T}:`;
+describe('invoice list is never served from a cache (database is the source of truth)', () => {
   const colleagueView = viewerOf('cashier', B1, U_B);
-  const list = (s: InvoicesService) =>
-    s.findAll(
-      TENANT,
-      B1,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      colleagueView,
-    );
-
-  it('switching a cart from shared to private empties every cached page at once, with no stale leak', async () => {
-    const { service, repo, delSpy } = buildInvoices(null);
-    let visibility = 'all_cashiers';
-    // what the database would answer for the colleague: the cart only while it is shared
-    repo.findAll.mockImplementation(() =>
-      Promise.resolve(visibility === 'all_cashiers' ? [{ id: 'h1' }] : []),
-    );
-    repo.updateHeldVisibility.mockImplementation(
-      (_t: unknown, _id: string, v: string) => {
-        visibility = v;
-        return Promise.resolve({ id: 'h1', held_visibility: v });
-      },
-    );
-
-    expect(await list(service)).toEqual([{ id: 'h1' }]);
-    expect(await list(service)).toEqual([{ id: 'h1' }]); // served from cache
-    expect(repo.findAll).toHaveBeenCalledTimes(1);
-
-    await service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
-    expect(delSpy).toHaveBeenCalledWith(PREFIX);
-
-    expect(await list(service)).toEqual([]); // not the stored page
-    expect(repo.findAll).toHaveBeenCalledTimes(2);
-  });
-
-  it('parking a cart and cancelling a parked cart also flush the cached pages', async () => {
-    const { service, delSpy } = buildInvoices(null);
-    await service.holdOrder(
-      TENANT,
-      {
-        branch_id: B1,
-        items: [{ item_id: 'i1', item_name: 'x', quantity: 1, unit_price: 5 }],
-      },
-      ME,
-      'cashier',
-    );
-    expect(delSpy).toHaveBeenCalledWith(PREFIX);
-    delSpy.mockClear();
-    await service.cancelHeldOrder(TENANT, 'h1', ME, 'cashier');
-    expect(delSpy).toHaveBeenCalledWith(PREFIX);
-  });
-
-  it('a private cart is never served from one user cached page to another', async () => {
-    const { service, repo } = buildInvoices(null);
-    await service.findAll(
-      TENANT,
-      B1,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      viewerOf('cashier', B1, U_A),
-    );
-    await service.findAll(
-      TENANT,
-      B1,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      viewerOf('cashier', B1, U_B),
-    );
-    expect(repo.findAll).toHaveBeenCalledTimes(2);
-  });
-});
-
-// ---------------------------------------------------------------------------------------------
-// Versioned list cache: a read that overlaps a privacy change can never re-store a stale page,
-// and every Redis failure ends in "read the database", never in a stale page.
-// Real RedisCacheService + real InvoicesService over a shared in-memory Redis stand-in
-// (several service instances on one FakeRedis = several app instances on one Redis).
-// ---------------------------------------------------------------------------------------------
-describe('invoice list cache: versioned fence against stale pages', () => {
-  const view = (userId: string, branch: string | null = B1) =>
-    viewerOf('cashier', branch, userId);
   const list = (
     s: InvoicesService,
-    v: InvoiceViewer,
+    v: InvoiceViewer = colleagueView,
     tenant: TenantContext = TENANT,
     branch: string = B1,
   ) =>
@@ -1036,333 +952,128 @@ describe('invoice list cache: versioned fence against stale pages', () => {
       undefined,
       v,
     );
-  const isPage = (k: string) => k.startsWith('invoices:list:tenant:');
 
-  /** One shared "database" for the colleague's cart + N app instances on one Redis. */
-  function world() {
+  /** A database that answers for the colleague: the cart only while it is shared. */
+  function withDatabase(b: ReturnType<typeof buildInvoices>) {
     const db = { visibility: 'all_cashiers' };
-    let gate: Promise<void> | null = null;
-    const readerStarted: Array<() => void> = [];
-    const first = buildInvoices(null);
-    const fake = first.fake;
-    const wire = (b: ReturnType<typeof buildInvoices>) => {
-      b.repo.findAll.mockImplementation(async () => {
-        const snapshot = db.visibility; // the database is read HERE...
-        readerStarted.splice(0).forEach((f) => f());
-        const pending = gate;
-        if (pending !== null) await pending; // ...and the answer reaches the cache later
-        return snapshot === 'all_cashiers' ? [{ id: 'h1' }] : [];
-      });
-      b.repo.updateHeldVisibility.mockImplementation(
-        (_t: unknown, _id: string, v: string) => {
-          db.visibility = v;
-          return Promise.resolve({ id: 'h1', held_visibility: v });
-        },
-      );
-      return b;
-    };
-    const instances = [wire(first)];
-    const addInstance = () => {
-      const b = buildInvoices(null);
-      // same Redis, new process
-      const cache = new RedisCacheService(fake.asRedis());
-      (b.service as unknown as { cache: RedisCacheService }).cache = cache;
-      const wired = wire(b);
-      instances.push(wired);
-      return wired;
-    };
-    return {
-      db,
-      fake,
-      instances,
-      addInstance,
-      hold: () => {
-        let release!: () => void;
-        gate = new Promise<void>((r) => (release = r));
-        return () => {
-          gate = null;
-          release();
-        };
+    b.repo.findAll.mockImplementation(() =>
+      Promise.resolve(db.visibility === 'all_cashiers' ? [{ id: 'h1' }] : []),
+    );
+    b.repo.updateHeldVisibility.mockImplementation(
+      (_t: unknown, _id: string, v: string) => {
+        db.visibility = v;
+        return Promise.resolve({ id: 'h1', held_visibility: v });
       },
-      nextReaderStarts: () => new Promise<void>((r) => readerStarted.push(r)),
-      privatize: (i = 0) =>
-        instances[i].service.updateHeldVisibility(
-          TENANT,
-          'h1',
-          'self' as never,
-        ),
-    };
+    );
+    return db;
   }
 
-  it('reproduces the old race: a read that started before the change and ends after it cannot poison later reads', async () => {
-    const w = world();
-    const v = view(U_B);
-    const release = w.hold();
-    const started = w.nextReaderStarts();
-    const slow = list(w.instances[0].service, v); // reads "shared", then waits
-    await started;
-    await w.privatize(); // DB = self, fence run
+  it('every request goes to the database; the cache is neither read nor written', async () => {
+    const { service, repo, cache } = buildInvoices(null);
+    await list(service);
+    await list(service);
+    await list(service);
+    expect(repo.findAll).toHaveBeenCalledTimes(3);
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it('a stale cached page cannot be used: even a poisoned cache is ignored', async () => {
+    const b = buildInvoices(null);
+    withDatabase(b);
+    b.cache.get.mockResolvedValue([{ id: 'h1', stale: true }]);
+    await b.service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
+    expect(await list(b.service)).toEqual([]);
+  });
+
+  it('a cart switched from all_cashiers to self disappears from the colleague at the very next request', async () => {
+    const b = buildInvoices(null);
+    withDatabase(b);
+    expect(await list(b.service)).toEqual([{ id: 'h1' }]);
+    await b.service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
+    expect(await list(b.service)).toEqual([]);
+    expect(await list(b.service)).toEqual([]);
+    expect(await list(b.service, viewerOf('manager', B1, U_A))).toEqual([]); // not even a manager
+  });
+
+  it('a read in flight during the change cannot influence any later request', async () => {
+    const b = buildInvoices(null);
+    const db = withDatabase(b);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    b.repo.findAll.mockImplementation(async () => {
+      const snapshot = db.visibility; // read now...
+      await gate; // ...answered after the change
+      return snapshot === 'all_cashiers' ? [{ id: 'h1' }] : [];
+    });
+    const slow = list(b.service);
+    await b.service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
     release();
-    // that concurrent request may answer with what it read...
-    expect(await slow).toEqual([{ id: 'h1' }]);
-    // ...but it must NOT have left that page where the next request finds it
-    expect(await list(w.instances[0].service, v)).toEqual([]);
-    expect(await list(w.instances[0].service, v)).toEqual([]);
-  });
-
-  it('many reads overlapping the change: none of them survives it, for any user', async () => {
-    const w = world();
-    const users = [U_A, U_B, ME, OTHER].map((u) => view(u));
-    const release = w.hold();
-    const started = w.nextReaderStarts();
-    const readers = users.map((v) => list(w.instances[0].service, v));
-    await started;
-    await w.privatize();
-    release();
-    await Promise.all(readers);
-    for (const v of users)
-      expect(await list(w.instances[0].service, v)).toEqual([]);
-  });
-
-  it('readers that run DURING the change are not cached at all and see the database', async () => {
-    const w = world();
-    const v = view(U_B);
-    const holdAfterBegin = jest.spyOn(
-      w.instances[0].repo,
-      'updateHeldVisibility',
+    await slow;
+    b.repo.findAll.mockImplementation(() =>
+      Promise.resolve(db.visibility === 'all_cashiers' ? [{ id: 'h1' }] : []),
     );
-    let during: unknown;
-    holdAfterBegin.mockImplementation(async () => {
-      // the fence is already up here: a reader now must bypass the cache entirely
-      during = await list(w.instances[0].service, v);
-      w.db.visibility = 'self';
-      return { id: 'h1', held_visibility: 'self' };
-    });
-    await w.privatize();
-    expect(during).toEqual([{ id: 'h1' }]); // DB still said shared at that instant
-    expect(w.fake.keys().filter(isPage)).toEqual([]); // and it stored nothing
-    expect(await list(w.instances[0].service, v)).toEqual([]);
+    expect(await list(b.service)).toEqual([]); // nothing was stored by the slow reader
   });
 
-  it('concurrent privacy changes and readers settle on a fresh, cacheable state', async () => {
-    const w = world();
-    const v = view(U_B);
-    await list(w.instances[0].service, v);
-    await Promise.all([
-      w.privatize(),
-      w.privatize(),
-      w.privatize(),
-      list(w.instances[0].service, v),
-      list(w.instances[0].service, v),
-    ]);
-    expect(w.fake.keys().some((k) => k.startsWith('cachepend:'))).toBe(false);
-    expect(await list(w.instances[0].service, v)).toEqual([]);
-    const calls = w.instances[0].repo.findAll.mock.calls.length;
-    await list(w.instances[0].service, v);
-    expect(w.instances[0].repo.findAll.mock.calls.length).toBe(calls); // cached again
-  });
-
-  it('shared -> private: the next read of every user is empty (no page of the old version is reachable)', async () => {
-    const w = world();
-    const [a, b] = [view(U_A), view(U_B)];
-    expect(await list(w.instances[0].service, a)).toEqual([{ id: 'h1' }]);
-    expect(await list(w.instances[0].service, b)).toEqual([{ id: 'h1' }]);
-    await w.privatize();
-    expect(await list(w.instances[0].service, a)).toEqual([]);
-    expect(await list(w.instances[0].service, b)).toEqual([]);
-  });
-
-  it('keys and versions never cross users, branches or tenants', async () => {
-    const w = world();
-    const svc = w.instances[0].service;
-    await list(svc, view(U_A));
-    await list(svc, view(U_B));
-    await list(svc, view(U_A, B2), TENANT, B2);
-    const t2 = new TenantContext('ten-2', B1);
-    await svc.findAll(
-      t2,
-      B1,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { ...viewerOf('cashier', B1, U_A), tenantId: 'ten-2' },
-    );
-    const pages = w.fake.keys().filter(isPage);
-    expect(new Set(pages).size).toBe(4);
-    expect(pages.filter((k) => k.includes(`tenant:${T}:`))).toHaveLength(3);
-    expect(pages.filter((k) => k.includes(':tenant:ten-2:'))).toHaveLength(1);
-    // another tenant's change bumps only ITS version: tenant 1 pages stay valid and served
-    const before = w.instances[0].repo.findAll.mock.calls.length;
-    await svc.updateHeldVisibility(t2, 'x', 'self' as never);
-    await list(svc, view(U_A));
-    expect(w.instances[0].repo.findAll.mock.calls.length).toBe(before);
-  });
-
-  describe('Redis failures: always the database, never a stale page', () => {
-    it('version cannot be read: every request reads the database, nothing is read from or written to the cache', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v); // a page exists
-      const pagesBefore = w.fake.keys().filter(isPage);
-      w.fake.failCommands.add('hmget');
-      const n = w.instances[0].repo.findAll.mock.calls.length;
-      await list(w.instances[0].service, v);
-      await list(w.instances[0].service, v);
-      expect(w.instances[0].repo.findAll.mock.calls.length).toBe(n + 2);
-      expect(w.fake.keys().filter(isPage)).toEqual(pagesBefore); // nothing new stored
-    });
-
-    it('the version increment fails: the privacy change is NOT applied (503) and the database is untouched', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v);
-      w.fake.failCommands.add('hincrby');
-      await expect(w.privatize()).rejects.toThrow(/cannot be changed/);
-      expect(w.instances[0].repo.updateHeldVisibility).not.toHaveBeenCalled();
-      expect(w.db.visibility).toBe('all_cashiers');
-      // nothing stale can exist: DB and cache still agree
-      w.fake.failCommands.clear();
-      expect(await list(w.instances[0].service, v)).toEqual([{ id: 'h1' }]);
-    });
-
-    it('Redis is down for the whole change: refused (503), database untouched, consistent after recovery', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v);
-      w.fake.down = true;
-      await expect(w.privatize()).rejects.toThrow(/cannot be changed/);
-      expect(w.db.visibility).toBe('all_cashiers');
-      expect(await list(w.instances[0].service, v)).toEqual([{ id: 'h1' }]); // DB read
-      w.fake.down = false;
-      expect(await list(w.instances[0].service, v)).toEqual([{ id: 'h1' }]);
-    });
-
-    it('Redis goes down AFTER the fence went up: the old page cannot come back when Redis returns', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v); // old page cached under the old version
-      const oldPages = w.fake.keys().filter(isPage);
-      w.instances[0].repo.updateHeldVisibility.mockImplementation(() => {
-        w.db.visibility = 'self';
-        w.fake.down = true; // outage hits before the fence can be released
-        return Promise.resolve({ id: 'h1', held_visibility: 'self' });
-      });
-      await w.privatize(); // the change itself succeeded (DB is the truth)
-      expect(w.db.visibility).toBe('self');
-      expect(await list(w.instances[0].service, v)).toEqual([]); // outage: database
-      w.fake.down = false; // Redis comes back with the fence still marked in flight
-      expect(await list(w.instances[0].service, v)).toEqual([]); // still not cached, DB again
-      expect(w.fake.keys().filter(isPage)).toEqual(oldPages); // the old page only waits to expire
-      w.fake.advance(121_000); // the marker expires on its own
-      expect(await list(w.instances[0].service, v)).toEqual([]); // fresh page, correct content
-      expect(await list(w.instances[0].service, v)).toEqual([]);
-    });
-
-    it('the version key is lost (eviction / flush / expiry) while old pages remain: they are not served', async () => {
-      const w = world();
-      const v = view(U_B);
-      expect(await list(w.instances[0].service, v)).toEqual([{ id: 'h1' }]);
-      w.db.visibility = 'self'; // changed while the cache could not be told (e.g. before this release)
-      w.fake.lose((k) => k.startsWith('cachever:'));
-      expect(await list(w.instances[0].service, v)).toEqual([]); // new random epoch, old page unreachable
-    });
-
-    it('the version key is lost AND bumped back to the same counter: still a different version', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v);
-      const old = w.fake.keys().filter(isPage)[0];
-      w.fake.lose((k) => k.startsWith('cachever:'));
-      await list(w.instances[0].service, v);
-      expect(
-        w.fake
-          .keys()
-          .filter(isPage)
-          .filter((k) => k !== old),
-      ).toHaveLength(1);
-    });
-
-    it('a restart changes nothing: state is in Redis, not in the process', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v);
-      const restarted = w.addInstance(); // a brand-new process
-      const n = restarted.repo.findAll.mock.calls.length;
-      expect(await list(restarted.service, v)).toEqual([{ id: 'h1' }]);
-      expect(restarted.repo.findAll.mock.calls.length).toBe(n); // served from the shared cache
-      await w.privatize(1);
-      expect(await list(w.instances[0].service, v)).toEqual([]); // the old process sees it too
-    });
-  });
-
-  describe('several app instances on one Redis', () => {
-    it('a change made on instance 2 is visible on instance 1 immediately', async () => {
-      const w = world();
-      const second = w.addInstance();
-      const v = view(U_B);
-      expect(await list(w.instances[0].service, v)).toEqual([{ id: 'h1' }]);
-      await second.service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
-      expect(await list(w.instances[0].service, v)).toEqual([]);
-      expect(await list(second.service, v)).toEqual([]);
-    });
-
-    it('a read in flight on instance 1 cannot poison instance 2 after instance 2 made the change', async () => {
-      const w = world();
-      const second = w.addInstance();
-      const v = view(U_B);
-      const release = w.hold();
-      const started = w.nextReaderStarts();
-      const slow = list(w.instances[0].service, v);
-      await started;
-      await second.service.updateHeldVisibility(TENANT, 'h1', 'self' as never);
-      release();
-      await slow;
-      expect(await list(second.service, v)).toEqual([]);
-      expect(await list(w.instances[0].service, v)).toEqual([]);
-    });
-  });
-
-  describe('no regression in ordinary operation', () => {
-    it('repeated reads hit the cache; Redis calls per request are bounded', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v); // miss: version(1) + get + set
-      const afterMiss = w.fake.calls.length;
-      await list(w.instances[0].service, v); // hit: version(1 transaction) + get
-      const hit = w.fake.calls.slice(afterMiss);
-      expect(w.instances[0].repo.findAll).toHaveBeenCalledTimes(1);
-      expect(hit.filter((c) => c === 'exec')).toHaveLength(1);
-      expect(hit.filter((c) => c === 'get')).toHaveLength(1);
-      expect(hit.length).toBeLessThanOrEqual(5); // exec + its 2 queued commands + get
-    });
-
-    it('an ordinary invoice change still empties the cached pages (version bump)', async () => {
-      const w = world();
-      const v = view(U_B);
-      await list(w.instances[0].service, v);
-      await w.instances[0].service.holdOrder(
-        TENANT,
-        {
-          branch_id: B1,
-          items: [
-            { item_id: 'i1', item_name: 'x', quantity: 1, unit_price: 5 },
-          ],
-        },
-        ME,
-        'cashier',
-      );
-      await list(w.instances[0].service, v);
-      expect(w.instances[0].repo.findAll).toHaveBeenCalledTimes(2);
-    });
-
-    it('an ordinary invalidation that cannot bump never throws (as before)', async () => {
-      const w = world();
-      w.fake.failCommands.add('hincrby');
+  describe('Redis down: nothing depends on it', () => {
+    it('the visibility change is applied and the list stays correct', async () => {
+      const b = buildInvoices(null, { redisDown: true });
+      withDatabase(b);
+      expect(await list(b.service)).toEqual([{ id: 'h1' }]);
       await expect(
-        w.instances[0].service.cancelHeldOrder(TENANT, 'h1', ME, 'cashier'),
-      ).resolves.toBeDefined();
+        b.service.updateHeldVisibility(TENANT, 'h1', 'self' as never),
+      ).resolves.toEqual({ id: 'h1', held_visibility: 'self' });
+      expect(await list(b.service)).toEqual([]); // no leak either
+      expect(b.cache.get).not.toHaveBeenCalled();
     });
+
+    it('parking a cart and cancelling a parked cart work and do not touch the cache', async () => {
+      const b = buildInvoices(null, { redisDown: true });
+      await expect(
+        b.service.holdOrder(
+          TENANT,
+          {
+            branch_id: B1,
+            items: [
+              { item_id: 'i1', item_name: 'x', quantity: 1, unit_price: 5 },
+            ],
+          },
+          ME,
+          'cashier',
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        b.service.cancelHeldOrder(TENANT, 'h1', ME, 'cashier'),
+      ).resolves.toEqual({ id: 'h1', held: false });
+      expect(b.cache.delByPrefix).not.toHaveBeenCalled();
+    });
+  });
+
+  it('users, branches and tenants stay isolated: each request carries its own scope filter', async () => {
+    const { service, repo } = buildInvoices(null);
+    const t2 = new TenantContext('ten-2', B1);
+    await list(service, viewerOf('cashier', B1, U_A));
+    await list(service, viewerOf('cashier', B1, U_B));
+    await list(service, viewerOf('cashier', B2, U_A), TENANT, B2);
+    await list(
+      service,
+      { ...viewerOf('cashier', B1, U_A), tenantId: 'ten-2' },
+      t2,
+    );
+    const calls = repo.findAll.mock.calls as unknown[][];
+    expect(calls).toHaveLength(4);
+    const scope = (i: number) =>
+      calls[i][6] as { userId: string; filter: { branchId: string | null } };
+    expect(scope(0).userId).toBe(U_A);
+    expect(scope(1).userId).toBe(U_B);
+    expect(scope(2).filter.branchId).toBe(B2);
+    expect((calls[3][0] as TenantContext).tenantId).toBe('ten-2');
+    // a viewer asking for a branch outside their scope reaches no data at all
+    repo.findAll.mockClear();
+    expect(
+      await list(service, viewerOf('cashier', B1, U_A), TENANT, B2),
+    ).toEqual([]);
+    expect(repo.findAll).not.toHaveBeenCalled();
   });
 });

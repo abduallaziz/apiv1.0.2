@@ -3,7 +3,6 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
-  ServiceUnavailableException,
   Logger,
   Optional,
 } from '@nestjs/common';
@@ -82,23 +81,6 @@ function buildZatcaBuyer(
     postal_zone: c.address_postal ?? undefined,
   };
 }
-
-const INVOICES_LIST_TTL = 240; // 4 minutes
-// The invoice list pages of one tenant share ONE cache version (see RedisCacheService.readVersion):
-// any change that must leave cached pages is a version bump, never a best-effort key scan.
-const invoicesListCacheNs = (tenantId: string) => `invoices:list:${tenantId}`;
-const invoicesListCacheKey = (
-  tenantId: string,
-  branchId: string | undefined,
-  dateFrom: string | undefined,
-  dateTo: string | undefined,
-  status: string | undefined,
-  page: number,
-  perPage: number,
-  scopeTag: string,
-  version: string,
-) =>
-  `invoices:list:tenant:${tenantId}:v:${version}:branch:${branchId ?? 'all'}:from:${dateFrom ?? 'any'}:to:${dateTo ?? 'any'}:status:${status ?? 'all'}:page:${page}:perPage:${perPage}:scope:${scopeTag}`;
 
 import {
   InvoiceViewScopeService,
@@ -1445,66 +1427,24 @@ export class InvoicesService {
         ? await this.viewScope.listFilter(viewer, branchId)
         : ({ kind: 'deny' } as const);
     if (filter.kind === 'deny') return [];
-    // The cache is used only under a PROVEN version: if it cannot be proven (Redis error, or a
-    // privacy change in flight) the request reads the database and neither reads nor writes the cache.
-    const ns = invoicesListCacheNs(tenant.tenantId);
-    const version = await this.cache.readVersion(ns);
-    if (version === null) {
-      return this.repo.findAll(
-        tenant,
-        branchId,
-        dateFrom,
-        dateTo,
-        pagination,
-        status,
-        { filter, userId: viewer.userId },
-      );
-    }
-    const cacheKey = invoicesListCacheKey(
-      tenant.tenantId,
-      branchId,
-      dateFrom,
-      dateTo,
-      status,
-      pagination.page,
-      pagination.perPage,
-      filter.cacheTag,
-      version,
-    );
-
-    const cached =
-      await this.cache.get<Awaited<ReturnType<InvoicesRepository['findAll']>>>(
-        cacheKey,
-      );
-    if (cached) return cached;
-
-    const data = await this.repo.findAll(
+    // Database is the source of truth: the list is NEVER served from the cache, so what a viewer
+    // may see is decided by the visibility filter on every request (cache is not an authorization
+    // boundary, and a Redis outage can neither leak nor block anything here).
+    return this.repo.findAll(
       tenant,
       branchId,
       dateFrom,
       dateTo,
       pagination,
       status,
-      { filter, userId: viewer.userId },
+      {
+        filter,
+        userId: viewer.userId,
+      },
     );
-    await this.cache.set(cacheKey, data, INVOICES_LIST_TTL);
-    return data;
   }
 
-  /**
-   * Ordinary invalidation (new / cancelled invoices, parked carts): advance the tenant's list version
-   * (atomic; one retry), then sweep keys of the old unversioned format for instances still running
-   * the previous release. Best effort like before: none of these changes makes a cached page reveal
-   * something to someone who may not see it (privacy-tightening changes use the strict path below).
-   */
   private async invalidateList(tenantId: string): Promise<void> {
-    const ns = invoicesListCacheNs(tenantId);
-    if (!(await this.cache.bumpVersion(ns))) {
-      if (!(await this.cache.bumpVersion(ns)))
-        this.logger.warn(
-          `invoice list version bump failed (tenant ${tenantId})`,
-        );
-    }
     await this.cache.delByPrefix(`invoices:list:tenant:${tenantId}:`);
   }
 
@@ -1726,8 +1666,6 @@ export class InvoicesService {
         subtotal,
       },
     });
-    // a parked cart is a row of the invoice list: a cached page must not outlive it
-    await this.invalidateList(tenant.tenantId);
 
     return this.repo.findById(tenant, order.id);
   }
@@ -1761,34 +1699,14 @@ export class InvoicesService {
     id: string,
     visibility: HeldOrderVisibility,
   ) {
-    // Privacy-tightening change: it is applied only once the list cache is provably fenced.
-    // begin = atomic version bump + "change in flight" marker (no reader can cache meanwhile);
-    // end = another bump after the database write, so nothing read before the write survives.
-    // If Redis cannot confirm the fence the change is NOT applied (nothing to undo, nothing stale).
-    const ns = invoicesListCacheNs(tenant.tenantId);
-    const token = await this.cache.beginInvalidation(ns);
-    if (!token) {
-      throw new ServiceUnavailableException(
-        'Held cart visibility cannot be changed right now. Try again shortly.',
-      );
-    }
-    let updated: Awaited<
-      ReturnType<InvoicesRepository['updateHeldVisibility']>
-    >;
-    try {
-      updated = await this.repo.updateHeldVisibility(tenant, id, visibility);
-    } finally {
-      // If this fails the marker simply expires (RedisCacheService.PENDING_TTL_SECONDS) and no
-      // reader could cache in between, so no stale page exists under the current version.
-      if (!(await this.cache.endInvalidation(ns, token)))
-        this.logger.warn(
-          `invoice list fence release failed (tenant ${tenant.tenantId}); it expires on its own`,
-        );
-    }
+    const updated = await this.repo.updateHeldVisibility(
+      tenant,
+      id,
+      visibility,
+    );
     if (!updated) {
       throw new NotFoundException('Held order not found');
     }
-    await this.cache.delByPrefix(`invoices:list:tenant:${tenant.tenantId}:`);
     return updated;
   }
 
@@ -1812,7 +1730,6 @@ export class InvoicesService {
       resource_id: id,
       branch_id: cancelled.branch_id ?? null,
     });
-    await this.invalidateList(tenant.tenantId);
 
     return { id, held: false };
   }

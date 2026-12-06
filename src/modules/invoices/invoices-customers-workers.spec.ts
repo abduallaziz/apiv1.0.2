@@ -22,9 +22,7 @@ function build(opts: {
     create: jest.fn().mockResolvedValue({ id: 'order-1' }),
     insertItems: jest.fn().mockResolvedValue(['oi-1']),
     createWithItemsPooled: jest.fn().mockResolvedValue({ id: 'order-1' }),
-    getInvoiceNumberFormat: jest
-      .fn()
-      .mockResolvedValue({ prefix: 'INV-', padding: 6 }),
+    getInvoiceNumberFormat: jest.fn().mockResolvedValue({ prefix: 'INV-', padding: 6 }),
     getBranchDefaultWarehouse: jest.fn().mockResolvedValue(null),
     findViewRow: jest.fn().mockResolvedValue({
       tenant_id: 't1',
@@ -71,11 +69,7 @@ function build(opts: {
     {} as any,
     customers as any,
     { notify: jest.fn().mockResolvedValue(undefined) } as any,
-    {
-      delByPrefix: jest.fn().mockResolvedValue(undefined),
-      bumpVersion: jest.fn().mockResolvedValue(true),
-      readVersion: jest.fn().mockResolvedValue(null),
-    } as any,
+    { delByPrefix: jest.fn().mockResolvedValue(undefined) } as any,
     config as any,
     { assertOpenSession: jest.fn().mockResolvedValue(undefined) } as any,
     {} as any,
